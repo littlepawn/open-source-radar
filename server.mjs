@@ -179,9 +179,17 @@ CREATE TABLE IF NOT EXISTS events (
 addColumn("tags", "parent", "parent TEXT");
 
 const now = () => new Date().toISOString();
+// events 表只在 log() 里按条数节流清理：broadcast() 一轮同步会被调 20~30 次，
+// 原来每次都跑一条 DELETE FROM events，等于每同步几十个仓库就白写一次事务。
+// 这里改为每插入 100 条才清一次，效果相同（表规模封顶在 ~2100 行），写入少两个数量级。
+let eventsSincePrune = 0;
 function log(level, msg) {
   try {
     db.query("INSERT INTO events (at, level, msg) VALUES (?,?,?)").run(now(), level, String(msg).slice(0, 2000));
+    if (++eventsSincePrune >= 100) {
+      eventsSincePrune = 0;
+      db.query("DELETE FROM events WHERE id <= (SELECT MAX(id)-2000 FROM events)").run();
+    }
   } catch {}
   console.log(`[${level}] ${msg}`);
 }
@@ -944,7 +952,6 @@ function scheduleAutoSync() {
 
 const listeners = new Set();
 function broadcast(obj) {
-  db.query("DELETE FROM events WHERE id <= (SELECT MAX(id)-2000 FROM events)").run();
   for (const fn of listeners) {
     // 吞掉单个监听器的异常，别让一个坏流打断整轮广播
     try { fn(obj); } catch {}
