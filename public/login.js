@@ -41,7 +41,17 @@ $("#loginForm").onsubmit = async (e) => {
   }
 };
 
-// 已登录就直接进去
+// 已登录就直接进去；服务器配了 GITHUB_TOKEN 时自动走一次空 token 登录
+// （服务端会用环境变量 token 验证后发会话），保住「开箱即用」的体验。
 fetch("/api/auth/state").then((r) => r.json()).then((d) => {
-  if (d.authed) location.href = "/";
+  if (d.authed) { location.href = "/"; return; }
+  if (d.token_source === "env") {
+    fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    }).then((r) => r.json()).then((res) => {
+      if (res.ok) location.href = "/";
+    }).catch(() => {});
+  }
 }).catch(() => {});

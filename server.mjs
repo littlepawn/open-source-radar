@@ -574,7 +574,7 @@ db.query("DELETE FROM sessions WHERE exp < ?").run(Date.now());
 let rates = {};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function gh(path, { retry = 3, accept } = {}) {
+async function gh(path, { retry = 3, accept, maxWaitMs = 15 * 60 * 1000 } = {}) {
   const url = path.startsWith("http") ? path : GH + path;
   for (let attempt = 0; attempt <= retry; attempt++) {
     const headers = {
@@ -641,6 +641,10 @@ async function gh(path, { retry = 3, accept } = {}) {
       const delay = retryAfter || Math.min(wait + 500, 15 * 60 * 1000);
       if (attempt === retry) {
         throw new Error(`GitHub 限速 ${res.status} ${url} ${bodyText.slice(0, 200)}`);
+      }
+      // 请求路径（搜索、收编）等不了 15 分钟：超上限就当场报错，让前端提示用户稍后再试。
+      if (delay > maxWaitMs) {
+        throw new Error(`GitHub ${res.status} 限速，需等约 ${Math.ceil(delay / 60000)} 分钟后重试`);
       }
       if (!currentToken() && attempt === 0) {
         const mins = Math.max(1, Math.ceil((delay + 1000) / 60000));
@@ -1185,7 +1189,8 @@ async function fetchReadme(row) {
 // 发现页的仓库不在本地库：点开时按 GitHub id 拉详情入库（source=discover），
 // 抽屉的简介/标签/README/隐藏等操作才有落点。404/403（TOS 封禁等）返回 null。
 async function adoptRepo(id) {
-  const ghRepo = await gh(`/repositories/${id}`).catch(() => null);
+  // 收编是用户点开详情页触发的请求路径：限流等不了 15 分钟
+  const ghRepo = await gh(`/repositories/${id}`, { maxWaitMs: 20_000 }).catch(() => null);
   if (!ghRepo || !ghRepo.id || !ghRepo.full_name) return null;
   const row = saveRepo(ghRepo, "discover", null);
   if (!row) return null;
@@ -1204,7 +1209,7 @@ const CN_BLOCK = /(色情|博彩|赌博|代刷|刷单|外挂辅助售卖)/;
 // （拼 GitHub 搜索语法时一个负号就能把 query 玩坏，得靠测试守边界。）
 async function discover({ sort = "stars", q = "", stars, days, per_page = 30, page = 1 } = {}) {
   const { query, sortField } = buildDiscoverQuery({ sort, q, stars, days });
-  const data = await gh(`/search/repositories?q=${encodeURIComponent(query)}&sort=${sortField}&order=desc&per_page=${per_page}&page=${page}`);
+  const data = await gh(`/search/repositories?q=${encodeURIComponent(query)}&sort=${sortField}&order=desc&per_page=${per_page}&page=${page}`, { maxWaitMs: 20_000 });
   if (data.notFound) return { items: [], total: 0, query };
   const items = (data.items || []).filter((r) => {
     const hay = `${r.full_name} ${r.description || ""} ${(r.topics || []).join(" ")}`;
@@ -1463,16 +1468,19 @@ const server = Bun.serve({
     if (p === "/api/auth/login" && req.method === "POST") {
       const b = await req.json().catch(() => ({}));
       const token = String(b.token || "").trim();
-      // 必须有 token 才放行
-      if (!token) return json({ error: "请填写 GitHub Personal Access Token" }, 400);
+      // 服务器配了 GITHUB_TOKEN 时允许空 token 登录：用环境变量里的 token
+      // 过一次 /user 验证就发会话。ENV_TOKEN 不再自动免鉴权（那是个越权口子），
+      // 但保留「打开登录页点一下就进」的体验。
+      if (!token && !ENV_TOKEN) return json({ error: "请填写 GitHub Personal Access Token" }, 400);
       if (!/^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{40,})$/.test(token))
         return json({ error: "token 格式不对，应以 ghp_ / gho_ / ghu_ / ghs_ / github_pat_ 开头" }, 400);
       // 真调一次 GitHub 验证
       let who;
+      const loginToken = token || ENV_TOKEN;
       try {
         const res = await outboundFetch(`${GH}/user`, {
           headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${loginToken}`,
             Accept: "application/vnd.github+json",
             "User-Agent": "open-source-radar/1.0",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -1527,7 +1535,9 @@ const server = Bun.serve({
       const isAsset = ASSET_FILES.has(PAGE_ALIAS[p] || p.replace(/^\//, ""));
       if (!isLoginPage && !isAsset) {
         // 未登录直接跳登录页（首屏拦截）
-        if (!ENV_TOKEN && !sessionInfo(req)) {
+        // ENV_TOKEN 只是配额来源，不再当登录态：配了它就整站免鉴权，
+        // 等于把私人收藏库开给所有能访问到这个端口的人。
+        if (!sessionInfo(req)) {
           return new Response(null, { status: 302, headers: { location: "/login" } });
         }
       }
@@ -1536,12 +1546,12 @@ const server = Bun.serve({
 
     /* ---- 其余 API 一律要求登录 ---- */
     if (p.startsWith("/api/") && !p.startsWith("/api/auth/")) {
-      if (!ENV_TOKEN && !sessionInfo(req)) return json({ error: "未登录", needs_login: true }, 401);
+      if (!sessionInfo(req)) return json({ error: "未登录", needs_login: true }, 401);
     }
 
     /* ---- SSE 进度 ---- */
     if (p === "/api/events") {
-      if (!ENV_TOKEN && !sessionInfo(req)) return json({ error: "未登录", needs_login: true }, 401);
+      if (!sessionInfo(req)) return json({ error: "未登录", needs_login: true }, 401);
       let closed = false;
       const stream = new ReadableStream({
         start(ctrl) {
@@ -1558,7 +1568,13 @@ const server = Bun.serve({
           };
           const send = (o) => {
             if (closed) return;
-            try { ctrl.enqueue(enc.encode(`data: ${JSON.stringify(o)}\n\n`)); } catch { stop(); }
+            // 无背压的 SSE：客户端停住不读时 desiredSize 会一直为负，
+            // 广播事件在内存里无限堆积。丢事件是安全的（都是可再拉的状态），
+            // 连 ping 都发不出去时说明连接已死，交给 abort 清理。
+            try {
+              if (ctrl.desiredSize !== null && ctrl.desiredSize <= 0) return;
+              ctrl.enqueue(enc.encode(`data: ${JSON.stringify(o)}\n\n`));
+            } catch { stop(); }
           };
           send({ type: "hello", ...syncState });
           listeners.add(send);
@@ -1848,9 +1864,17 @@ const server = Bun.serve({
         const cfg = getAiConfig();
         // 允许用表单里还没保存的 base_url/key 直接试，省得先存一次
         const baseUrlRaw = String(b.base_url || cfg.base_url || "").trim();
-        const key = String(b.api_key || "").trim() || aiKey();
         if (!baseUrlRaw) return json({ error: "先填 Base URL" }, 400);
-        if (!key) return json({ error: "先填 API Key" }, 400);
+        // 保存的 key 只能发给保存的那个地址。表单里换了个 base_url 又没填 key
+        // 时拿 aiKey() 兜底，等于把存的 key 发给任意主机（一台恶意端点就能收走）。
+        let key = String(b.api_key || "").trim();
+        if (!key) {
+          const savedBase = resolveBaseUrl(String(cfg.base_url || "").trim());
+          if (!savedBase || resolveBaseUrl(baseUrlRaw) !== savedBase) {
+            return json({ error: "换了地址验证时必须填 API Key（不会把保存的 key 发到别的地址）" }, 400);
+          }
+          key = aiKey();
+        }
         // 有的服务商 /models 走非标准路径（如 Anthropic 的 native 端点没有 /v1/models），
         // 用归一化后的地址尝试，拿不到再按「验证失败但 chat 仍可用」如实回
         const baseUrl = resolveBaseUrl(baseUrlRaw);
@@ -2153,8 +2177,18 @@ const server = Bun.serve({
           hidden: db.query("SELECT * FROM hidden").all(),
           // AI 配置、自动同步设置、同步游标全在 meta 里。早先没导出它，
           // 「导出备份」恢复后 AI 要重配、自动同步要重开，等于备份少了一半。
+          // ai_key 实际存 auth 表（LIKE 'ai_api_key%' 永远匹配不到，历史遗留的防御）；
+          // proxy_url 在带凭证时整串在 auth 表加密，meta 里是无凭证段，可直接导。
+          // 有凭证时 meta.proxy_url 也可能是完整串（老数据），统一剥掉 userinfo。
           meta: db.query("SELECT k, v FROM meta WHERE k NOT LIKE 'ai_api_key%'").all()
-            .reduce((o, r) => { o[r.k] = r.v; return o; }, {}),
+            .reduce((o, r) => {
+              if (r.k === "proxy_url" && /\/\/[^@/]+@/.test(r.v)) {
+                o[r.k] = r.v.replace(/\/\/([^@/]+)@/, "//***@");
+              } else {
+                o[r.k] = r.v;
+              }
+              return o;
+            }, {}),
         };
         return new Response(JSON.stringify(data, null, 1), {
           headers: {
