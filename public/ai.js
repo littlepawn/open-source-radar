@@ -19,6 +19,10 @@
     const t = await r.text();
     let d;
     try { d = JSON.parse(t); } catch { d = t; }
+    if (r.status === 401 && d && d.needs_login) {
+      location.href = "/login";
+      throw new Error("未登录");
+    }
     if (!r.ok) throw new Error((d && d.error) || `HTTP ${r.status}`);
     return d;
   };
@@ -35,7 +39,7 @@
   // 用户动过的字段。每次进设置页都会 load() 一次，若无条件回填，
   // 用户填一半切走再回来就被冲成已保存的值——和发现页阈值被重置是同一类问题。
   const dirty = new Set();
-  const isDirty = () => dirty.size > 0;
+  const isDirty = () => dirty.size > 0 || $("#aiEnabled")?.dataset.touched === "1";
   const TRACKED = ["#aiBase", "#aiModel", "#aiTemp", "#aiMax", "#aiExtra", "#aiKey"];
 
   // 按指纹比对：值没变就不算「用户改过」，避免程序化回填自己把自己标脏。
@@ -170,6 +174,7 @@
     if (key) body.api_key = key;   // 留空＝保留已存的 Key
     try {
       await api("/api/ai/config", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      if ($("#aiEnabled")) delete $("#aiEnabled").dataset.touched;
       $("#aiHint").textContent = "已保存";
       await load(true);   // 保存后以服务端为准重读，否则用户改过的字段会被 dirty 挡住不刷新
     } catch (e) {
@@ -243,11 +248,12 @@
     }
     // 上限 200：再多也只是滚动条变长，外加一堆 DOM
     const cur = inputEl().value.trim();
-    pop.innerHTML = rows.slice(0, 200).map((m, i) => {
+    const shown = rows.slice(0, 200);
+    pop.innerHTML = shown.map((m, i) => {
       const on = m === cur ? " on" : "";
       return `<div class="popitem${on}" role="option" aria-selected="${m === cur}" data-i="${i}" title="${esc(m)}">${esc(m)}</div>`;
     }).join("");
-    if (popIdx >= rows.length) popIdx = rows.length - 1;
+    if (popIdx >= shown.length) popIdx = shown.length - 1;
     paintIdx();
   }
 
@@ -312,7 +318,7 @@
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         if (pop.hidden) openPop({ filter: false });
-        const n = visibleModels().length;
+        const n = Math.min(visibleModels().length, 200);
         if (!n) return;
         popIdx = e.key === "ArrowDown" ? (popIdx + 1) % n : (popIdx <= 0 ? n - 1 : popIdx - 1);
         paintIdx();
@@ -370,6 +376,7 @@
       // 只有一个候选就没得选，直接填上省一次点击
       if (d.models.length === 1) {
         $("#aiModel").value = d.models[0];
+        $("#aiModel").dispatchEvent(new Event("input", { bubbles: true }));
       }
       // 拉完直接把面板摊开：用户的下一步动作必然是「挑一个」，
       // 让他再点一次箭头纯属浪费。列表已在本地，打开不产生请求。
@@ -398,6 +405,7 @@
     const r = $("#aiPromptReset");
     if (r) r.onclick = () => {
       $("#aiExtra").value = defaultPrompt;
+      $("#aiExtra").dispatchEvent(new Event("input", { bubbles: true }));
       $("#aiHint").textContent = "已填回默认分析提示词，记得保存";
     };
     const en = $("#aiEnabled");

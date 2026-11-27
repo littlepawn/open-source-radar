@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test";
 import {
   estimateTokens, clip, pickKeyFiles, topDirs, buildMessages, AI_PRESETS, validateAiConfig,
   matchProvider, normalizeModels, resolveBaseUrl, presetById, explainConnError,
+  buildEnrichMessages, parseEnrichResult,
 } from "../lib/ai.mjs";
 
 describe("estimateTokens", () => {
@@ -343,5 +344,28 @@ describe("explainConnError：容器内 127.0.0.1 的提示", () => {
 
   test("域名不规范也不崩，仍给可读提示", () => {
     expect(explainConnError(connErr(), "not a url", { inDocker: true })).toContain("连不上");
+  });
+});
+
+describe("buildEnrichMessages / parseEnrichResult", () => {
+  test("组装包含现有标签库的 enrich prompt", () => {
+    const msgs = buildEnrichMessages(
+      { full_name: "a/b", description: "CLI tool", topics: '["cli"]', language: "Go", stars: 100 },
+      ["命令行工具", "网络代理"],
+      { readme: "# a/b\nfast cli", tree: ["cmd/main.go"] }
+    );
+    expect(msgs.length).toBe(2);
+    expect(msgs[1].content).toContain("命令行工具、网络代理");
+    expect(msgs[1].content).toContain("fast cli");
+  });
+
+  test("parseEnrichResult 支持 markdown 代码块并限制 tags 最多 3 个", () => {
+    const res = parseEnrichResult('```json\n{"digest":"轻量 Go 命令行代理工具","tags":["命令行工具","网络代理","Go","多余"]}\n```');
+    expect(res.digest).toBe("轻量 Go 命令行代理工具");
+    expect(res.tags).toEqual(["命令行工具", "网络代理", "Go"]);
+  });
+
+  test("parseEnrichResult 缺 digest 时抛错", () => {
+    expect(() => parseEnrichResult('{"digest":"","tags":[]}')).toThrow();
   });
 });

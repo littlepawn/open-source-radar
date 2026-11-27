@@ -174,8 +174,10 @@
       const ALT_RE = "([^\\]]{0,200})";
       const LABEL_RE = "([^\\]]{1,200})";
       // 没有 "](" 就不必跑正则：真实 README 里绝大多数行都没有链接
+      const unescAmp = (u) => String(u || "").replace(/&amp;/g, "&");
       if (t.includes("](")) {
       t = t.replace(new RegExp("!\\[" + ALT_RE + "\\]\\(\\s*" + URL_RE + "[^)]{0,2048}\\)", "g"), (_, alt, src2) => {
+        src2 = unescAmp(src2);
         if (!/^https?:\/\//i.test(src2) && !SAFE_DATA_IMG.test(src2)) {
           if (!base) return "";
           src2 = cdn(base, src2);
@@ -183,6 +185,7 @@
         return `<img src="${esc(src2)}" alt="${alt}" loading="lazy">`;
       });
       t = t.replace(new RegExp("\\[" + LABEL_RE + "\\]\\(\\s*" + URL_RE + "[^)]{0,2048}\\)", "g"), (_, label, href) => {
+        href = unescAmp(href);
         if (/^https?:\/\//i.test(href)) return `<a href="${esc(href)}" target="_blank" rel="noreferrer">${label}</a>`;
         if (href.startsWith("#")) return `<a class="mdlink" href="${esc(href)}">${label}</a>`;
         return label;

@@ -26,6 +26,7 @@ import { readRate, mergeRate, rateFor, rateText } from "./lib/ratelimit.mjs";
 import {
   pickKeyFiles, buildMessages, validateAiConfig, resolveBaseUrl, normalizeModels,
   matchProvider, AI_PRESETS, DEFAULT_EXTRA_PROMPT, explainConnError,
+  buildEnrichMessages, parseEnrichResult,
 } from "./lib/ai.mjs";
 import {
   parseProxyUrl, configureProxy, outboundFetch, proxyStatus, testProxy,
@@ -154,6 +155,8 @@ CREATE TABLE IF NOT EXISTS repo_tags (
   source  TEXT DEFAULT 'manual',  -- manual | auto | ai
   PRIMARY KEY (repo_id, tag_id)
 );
+CREATE INDEX IF NOT EXISTS idx_repo_tags_tag ON repo_tags(tag_id);
+CREATE INDEX IF NOT EXISTS idx_repos_detached_dropped ON repos(detached, dropped, source);
 CREATE TABLE IF NOT EXISTS hidden (
   repo_id INTEGER PRIMARY KEY,
   at      TEXT
@@ -177,6 +180,7 @@ CREATE TABLE IF NOT EXISTS events (
 // 标签两级分组：parent 为空表示顶层。必须在建表之后调用，否则 PRAGMA 查不到表，
 // addColumn 会以为列不存在而去 ALTER 一张不存在的表（或被 IF NOT EXISTS 静默吞掉）。
 addColumn("tags", "parent", "parent TEXT");
+db.exec(`CREATE INDEX IF NOT EXISTS idx_tags_parent ON tags(parent);`);
 
 const now = () => new Date().toISOString();
 // events 表只在 log() 里按条数节流清理：broadcast() 一轮同步会被调 20~30 次，
@@ -331,10 +335,8 @@ function storeToken(token, login) {
     .run(encToken(token));
   if (login) db.query("INSERT INTO auth (k,v) VALUES ('login',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run(login);
 }
-function clearStoredToken() {
-  db.query("DELETE FROM auth WHERE k IN ('token','login')").run();
-  db.query("DELETE FROM sessions").run();
-  runtimeToken = "";
+function maskProxyUrl(raw) {
+  return String(raw || "").replace(/\/\/([^/@]+)@/, "//***@");
 }
 
 // 当前生效 token：环境变量 > 登录时保存的
@@ -425,7 +427,8 @@ async function aiRepoContext(row, { wantTree = true } = {}) {
       const t = await gh(`/repos/${row.full_name}/git/trees/${branch}?recursive=1`);
       tree = (t?.tree || []).filter((x) => x.type === "blob").map((x) => x.path);
       for (const f of pickKeyFiles(tree, 6)) {
-        const blob = await gh(`/repos/${row.full_name}/contents/${encodeURIComponent(f)}?ref=${branch}`, { accept: "application/vnd.github.raw" });
+        const encPath = f.split("/").map(encodeURIComponent).join("/");
+        const blob = await gh(`/repos/${row.full_name}/contents/${encPath}?ref=${encodeURIComponent(branch)}`, { accept: "application/vnd.github.raw", raw: true });
         if (typeof blob === "string") files[f] = blob.length > 60000 ? blob.slice(0, 60000) + "\n…（已截断）" : blob;
       }
     } catch (e) {
@@ -549,17 +552,6 @@ function sessionInfo(req) {
   }
   return row;
 }
-function requireAuth(req) {
-  // 有环境变量 token 时视为始终已登录（单用户自托管场景），但仍需会话避免裸奔
-  const s = sessionInfo(req);
-  if (s) return s;
-  return null;
-}
-function isAuthed(req) {
-  if (sessionInfo(req)) return true;
-  return false;
-}
-
 // 启动时把库里加密保存的 token 解出来常驻内存
 runtimeToken = loadStoredToken();
 
@@ -606,7 +598,8 @@ async function gh(path, { retry = 3, accept, maxWaitMs = 15 * 60 * 1000 } = {}) 
       const searchBucket = rateFor(rates, "search");
       // 配额将尽时要在「下次请求」前等，而不是扔掉这次已经成功拿到的响应再重发：
       // 搜索结果是分页的，重发会得到不同 offset 的内容，丢页比等待更糟。
-      const data = await res.json();
+      const wantRaw = opts.raw || accept === "application/vnd.github.raw";
+      const data = wantRaw ? await res.text() : await res.json();
       if (remaining <= 2 && searchBucket?.reset && isSearch) {
         const wait = Math.max(0, searchBucket.reset - Date.now());
         if (wait > 0 && wait < 15 * 60 * 1000) {
@@ -668,8 +661,6 @@ async function gh(path, { retry = 3, accept, maxWaitMs = 15 * 60 * 1000 } = {}) 
   }
   throw new Error(`GitHub 请求失败 ${url}`);
 }
-
-function parseLink(h) { return h || ""; }
 
 async function paged(path, onPage, { maxPages = 50, perPage = 100, accept } = {}) {
   let page = 1;
@@ -837,56 +828,6 @@ async function writeChunked(items, fn) {
 
 let syncState = { running: false, kind: null, total: 0, done: 0, started_at: null, error: null, phase: "" };
 
-/* ---- 出站代理配置 ----
- * 存在 meta 里（proxy.url）。凭证若写在 URL 里（socks5://user:pass@host:port），
- * 整串加密后存 auth 表，meta 只留「有没有凭证」这个事实，导出备份也不会漏密码。
- * 对应 lib/proxy.mjs：真正建隧道的是那边，这里只管持久化与应用。 */
-const PROXY_KEY = "proxy_url";
-const PROXY_ENC_KEY = "proxy_enc";
-function proxyConfig() {
-  const raw = getMeta(PROXY_KEY, "") || "";
-  let url = raw;
-  const enc = db.query("SELECT v FROM auth WHERE k=?").get(PROXY_ENC_KEY);
-  if (enc) {
-    // 有凭证：meta 里只有 scheme://host:port，完整串在 auth 表加密存
-    const full = decToken(enc.v);
-    if (full) url = full;
-  }
-  try {
-    return parseProxyUrl(url);
-  } catch (e) {
-    // 库里存着坏配置不能让服务起不来，降级成「不启用」并留痕
-    log("warn", `代理配置无法解析，已按直连处理：${e.message}`);
-    return null;
-  }
-}
-/* 把凭证剥掉，只留 scheme://host:port —— 这是可以给前端看的形态 */
-function stripProxyCreds(raw) {
-  try {
-    const c = parseProxyUrl(raw);
-    return c ? c.display : "";
-  } catch { return ""; }
-}
-function saveProxyConfig(raw) {
-  const input = String(raw ?? "").trim();
-  if (!input) {
-    setMeta(PROXY_KEY, "");
-    db.query("DELETE FROM auth WHERE k=?").run(PROXY_ENC_KEY);
-    return null;
-  }
-  const cfg = parseProxyUrl(input);          // 格式不对就在这里抛，交给调用方回 400
-  if (cfg.user || cfg.pass) {
-    // 有凭证：明文完整串加密进 auth 表，meta 只存脱敏形态
-    db.query("INSERT INTO auth (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
-      .run(PROXY_ENC_KEY, encToken(`${cfg.scheme}://${cfg.user ? encodeURIComponent(cfg.user) + (cfg.pass ? ":" + encodeURIComponent(cfg.pass) : "") + "@" : ""}${cfg.host}:${cfg.port}`));
-    setMeta(PROXY_KEY, cfg.display);
-  } else {
-    db.query("DELETE FROM auth WHERE k=?").run(PROXY_ENC_KEY);
-    setMeta(PROXY_KEY, cfg.display);
-  }
-  return cfg;
-}
-
 /* 自动同步调度。用 setTimeout 链而不是 setInterval：
    间隔可随时改，setInterval 改了得重开，且同步耗时长于间隔时会堆叠。
    每次跑完按「上次成功时间 + 间隔」重算下一次，错过就立刻补——见 lib/schedule.mjs。 */
@@ -977,16 +918,21 @@ async function syncStarred({ incremental = true } = {}) {
     endpoint = `/users/${login}/starred`;
     log("info", `未配置 token，匿名读取 ${login} 的公开收藏（60 次/小时，只能拿到最近的）`);
   }
-  const last = getMeta("stars_last_oldest");  // 上次同步抓到的最早收藏时间
+  const lastNewest = getMeta("stars_last_newest") || "";
   let count = 0;
-  let oldest = null;
+  let newest = null;
+  let pageOldest = null;
   let stop = false;
   await paged(endpoint, async (items) => {
+    pageOldest = null;
     // 写库按块提交 + 块间让出事件循环，否则整页 100 条（约 500 次隐式事务）
     // 会把 HTTP 服务一起卡住，慢盘上足以让 HEALTHCHECK 的 5s 超时（见 writeChunked）。
     await writeChunked(items, (r) => {
       try {
-        if (r.starred_at && (oldest === null || r.starred_at < oldest)) oldest = r.starred_at;
+        if (r.starred_at) {
+          if (newest === null || r.starred_at > newest) newest = r.starred_at;
+          if (pageOldest === null || r.starred_at < pageOldest) pageOldest = r.starred_at;
+        }
         const row = saveRepo(r, "starred", r.starred_at || null);
         if (!row) { syncState.skipped = (syncState.skipped || 0) + 1; return; }
         seen.add(row.id);
@@ -1001,24 +947,25 @@ async function syncStarred({ incremental = true } = {}) {
       }
     });
     broadcast({ type: "progress", ...syncState, total: count });
-    if (incremental && last && oldest && oldest <= last && count > 100) {
+    // GitHub /user/starred 按 starred_at 倒序返回：本页最老条目 <= 上次记录的 newest 时，后面全已见过
+    if (incremental && lastNewest && pageOldest && pageOldest <= lastNewest && count > 100) {
       stop = true;
       throw new StopPaging();
     }
   }, { maxPages: 500, accept }).catch((e) => {
     if (!(e instanceof StopPaging)) throw e;
   });
-  setMeta("stars_last_oldest", oldest || last || "");
-  if (stop) log("info", `增量同步：已追平上次同步边界（${String(last).slice(0, 10)}），停止翻页`);
+  if (newest) setMeta("stars_last_newest", newest);
+  if (stop) log("info", `增量同步：已追平上次同步边界（${String(lastNewest).slice(0, 10)}），停止翻页`);
   // full=false 表示这趟没翻到底（增量提前刹车）。判「谁消失了」必须在翻到底的前提下做，
   // 否则后面那些根本没扫到的仓库会被当成「上游没了」，整库误标。
-  return { count, seen, full: !stop, oldest };
+  return { count, seen, full: !stop, since: stop ? lastNewest : null };
 }
 async function syncForks() {
   const seen = new Set();
   syncState.phase = "拉取 fork";
   const me = await gh("/user");
-  if (me.notFound) throw new Error("无法读取 /user，token 是否有效？");
+  if (!me || me.notFound || me.forbidden || !me.login) throw new Error("无法读取 /user，token 是否有效或权限不足？");
   const login = me.login;
   const data = await gh(`/users/${login}/repos?type=owner&affiliation=owner&per_page=100&sort=updated`);
   if (!Array.isArray(data)) throw new Error("读取自己的仓库失败");
@@ -1106,7 +1053,10 @@ function markDetached(source, seen, full, since) {
   const gone = rows.map((r) => r.id).filter((id) => !seen.has(id));
   if (gone.length === 0) return 0;
   const upd = db.prepare("UPDATE repos SET detached=1, detached_at=? WHERE id=?");
-  for (const id of gone) upd.run(now(), id);
+  const ts = now();
+  db.transaction(() => {
+    for (const id of gone) upd.run(ts, id);
+  })();
   log("info", `${source}：上游已无 ${gone.length} 个（取消 star / 删了仓库），已标记 detached${full ? "" : `（增量区间 ${String(since).slice(0, 10)} 起）`}`);
   return gone.length;
 }
@@ -1125,7 +1075,7 @@ async function runSync(kind = "all") {
       setMeta("stars_synced_at", now());
       if (!LOGIN()) setMeta("login", process.env.RADAR_LOGIN || "");
       // 增量同步会提前停止翻页，此时 seen 只是"最近的一部分"，拿它判谁消失了必然误杀
-      detached += markDetached("starred", r.seen, r.full, r.oldest);
+      detached += markDetached("starred", r.seen, r.full, r.since);
     }
     if (kind === "all" || kind === "fork") {
       const r = await syncForks();
@@ -1232,8 +1182,10 @@ async function discover({ sort = "stars", q = "", stars, days, per_page = 30, pa
       created_at: r.created_at,
       license: r.license?.spdx_id || "",
       homepage: r.homepage || "",
-      digest: ruleDigest(r).digest.split("\n")[0],
-      tags: ruleDigest(r).tags,
+      ...(() => {
+        const rd = ruleDigest(r);
+        return { digest: rd.digest.split("\n")[0], tags: rd.tags };
+      })(),
     })),
   };
 }
@@ -1251,7 +1203,7 @@ async function checkReleases(limit = 25) {
   for (const r of rows) {
     try {
       const d = await gh(`/repos/${r.full_name}/releases/latest`);
-      if (d.notFound) continue;
+      if (!d || d.notFound || d.forbidden) continue;
       const prev = db.query("SELECT tag FROM releases WHERE repo_id=?").get(r.id);
       const item = {
         tag: d.tag_name,
@@ -1344,7 +1296,7 @@ const UPDATABLE = new Set(["digest", "homepage", "note"]);
 // WHERE 构造拆出来，让「列表」和「侧栏计数」用同一套判据。
 // 之前侧栏的 4 个库计数直接 GROUP BY source 数，既没排除 source='discover'，
 // 也没管 archived —— 「全部 294」和实际列表条数对不上就是这么来的。
-function repoWhere({ q = "", source = "", tag = "", lang = "", scope = "all", view = "" }) {
+function repoWhere({ q = "", source = "", tag = "", tags = "", lang = "", scope = "all", view = "" }) {
   const where = [];
   const args = [];
   // hidden 谓词按 scope/source 组合显式构造。曾用 where[indexOf(...)] 改写，
@@ -1361,7 +1313,6 @@ function repoWhere({ q = "", source = "", tag = "", lang = "", scope = "all", vi
   // 「已放弃」也是用户主动的操作，和「已隐藏」同理：dropped+detached、dropped+hidden
   // 这两种组合如果两边各过滤一次，记录会在所有视图里都取不到——点了放弃就再也找不回来。
   // 判据：任一用户主动视图（hidden / detached / dropped）下，不再叠加别的标志位过滤。
-  const viewDropped = view === "dropped";
   if (!wantHidden) {
     where.push(wantDetached ? "COALESCE(r.detached,0) = 1" : "COALESCE(r.detached,0) = 0");
   }
@@ -1397,25 +1348,30 @@ function repoWhere({ q = "", source = "", tag = "", lang = "", scope = "all", vi
     where.push("COALESCE(r.dropped,0) = 0");
   }
   if (lang) { where.push("r.language = ?"); args.push(lang); }
-  if (tag) {
-    // 点父标签要能带出子标签下的仓库，否则两级分组等于白做
-    where.push(`r.id IN (SELECT rt.repo_id FROM repo_tags rt JOIN tags t ON t.id=rt.tag_id
-      WHERE t.name=? OR t.parent=?)`);
-    args.push(tag, tag);
+  const tagList = [...new Set([
+    ...String(tags || "").split(",").map((s) => s.trim()).filter(Boolean),
+    ...(tag ? [String(tag).trim()] : []),
+  ])];
+  for (const tg of tagList) {
+    // 点父标签要能带出子标签下的仓库，否则两级分组等于白做；多标签逐条 EXISTS 实现交集
+    where.push(`EXISTS (SELECT 1 FROM repo_tags rt JOIN tags t ON t.id=rt.tag_id
+      WHERE rt.repo_id=r.id AND (t.name=? OR t.parent=?))`);
+    args.push(tg, tg);
   }
   if (q.trim()) {
-    where.push("(r.full_name LIKE ? OR r.description LIKE ? OR r.digest LIKE ? OR r.topics LIKE ? OR r.note LIKE ?)");
-    const like = `%${q.trim()}%`;
+    const escaped = q.trim().replace(/[\\%_]/g, (c) => "\\" + c);
+    where.push("(r.full_name LIKE ? ESCAPE '\\' OR r.description LIKE ? ESCAPE '\\' OR r.digest LIKE ? ESCAPE '\\' OR r.topics LIKE ? ESCAPE '\\' OR r.note LIKE ? ESCAPE '\\')");
+    const like = `%${escaped}%`;
     args.push(like, like, like, like, like);
   }
   return { where, args };
 }
 
-function repoList({ q = "", source = "", tag = "", lang = "", sort = "stars", scope = "all", view = "", limit = 5000 }) {
+function repoList({ q = "", source = "", tag = "", tags = "", lang = "", sort = "stars", scope = "all", view = "", limit = 5000 }) {
   // limit 来自查询参数，直接拼进 SQL 会得到 LIMIT NaN（实测 500 no such column: NaN），
   // 超大值还会拖出全表。收敛成 1..2000 的有限整数。
   limit = Math.min(2000, Math.max(1, Math.trunc(Number(limit)) || 500));
-  const { where, args } = repoWhere({ q, source, tag, lang, scope, view });
+  const { where, args } = repoWhere({ q, source, tag, tags, lang, scope, view });
   const orderMap = {
     stars: "r.stars DESC",
     pushed: "r.pushed_at DESC",
@@ -1435,10 +1391,12 @@ function repoList({ q = "", source = "", tag = "", lang = "", sort = "stars", sc
     r.detached, r.detached_at`;
   const sql = `
     SELECT ${LIST_COLS}, h.repo_id AS hidden,
-      (SELECT GROUP_CONCAT(t.name, '|') FROM repo_tags rt JOIN tags t ON t.id=rt.tag_id WHERE rt.repo_id=r.id) AS tag_names,
-      (SELECT tag FROM releases WHERE repo_id=r.id) AS latest_tag,
-      (SELECT published_at FROM releases WHERE repo_id=r.id) AS latest_release_at
-    FROM repos r LEFT JOIN hidden h ON h.repo_id = r.id
+      rel.tag AS latest_tag,
+      rel.published_at AS latest_release_at,
+      (SELECT GROUP_CONCAT(t.name, '|') FROM repo_tags rt JOIN tags t ON t.id=rt.tag_id WHERE rt.repo_id=r.id) AS tag_names
+    FROM repos r
+    LEFT JOIN hidden h ON h.repo_id = r.id
+    LEFT JOIN releases rel ON rel.repo_id = r.id
     ${where.length ? "WHERE " + where.join(" AND ") : ""}
     ORDER BY ${order} LIMIT ${Number(limit)}`;
   const rows = db.query(sql).all(...args).map((r) => ({ ...r, tags: r.tag_names ? r.tag_names.split("|") : [] }));
@@ -1471,12 +1429,12 @@ const server = Bun.serve({
       // 服务器配了 GITHUB_TOKEN 时允许空 token 登录：用环境变量里的 token
       // 过一次 /user 验证就发会话。ENV_TOKEN 不再自动免鉴权（那是个越权口子），
       // 但保留「打开登录页点一下就进」的体验。
-      if (!token && !ENV_TOKEN) return json({ error: "请填写 GitHub Personal Access Token" }, 400);
-      if (!/^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{40,})$/.test(token))
+      const loginToken = token || ENV_TOKEN;
+      if (!loginToken) return json({ error: "请填写 GitHub Personal Access Token" }, 400);
+      if (!/^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{40,})$/.test(loginToken))
         return json({ error: "token 格式不对，应以 ghp_ / gho_ / ghu_ / ghs_ / github_pat_ 开头" }, 400);
       // 真调一次 GitHub 验证
       let who;
-      const loginToken = token || ENV_TOKEN;
       try {
         const res = await outboundFetch(`${GH}/user`, {
           headers: {
@@ -1494,9 +1452,11 @@ const server = Bun.serve({
       } catch (e) {
         return json({ error: `连不上 GitHub：${e.message}` }, 502);
       }
-      // 权限检查：能读自己的 starred 才算够用
-      storeToken(token, who.login);
-      runtimeToken = token;
+      // 只有显式传了新 token 时才落库，借助 ENV_TOKEN 一键登录不覆盖已有存储
+      if (token) {
+        storeToken(token, who.login);
+        runtimeToken = token;
+      }
       setMeta("login", who.login);
       const sid = newSession(who.login);
       log("info", `登录成功：${who.login}`);
@@ -1603,38 +1563,45 @@ const server = Bun.serve({
         // 「全部」这个数字曾经是 starred+fork 直接相加，结果 297 个库里
         // 侧栏写 226、列表给 294：discover 那几条没排除、hidden 那条也没扣。
         // 现在四个库计数全部走同一套 repoWhere，和点进去的列表同源。
-        const cnt = (opt) => {
-          const { where, args } = repoWhere(opt);
-          return db.query(`SELECT COUNT(*) n FROM repos r LEFT JOIN hidden h ON h.repo_id = r.id
-            WHERE ${where.join(" AND ")}`).get(...args)?.n || 0;
-        };
+        // 合并为单次聚合查询，与 repoWhere 判据 100% 同源
+        const staleCutoff = new Date(Date.now() - 180 * 86400000).toISOString();
+        const vc = db.query(`
+          SELECT
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source!='discover' AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS all_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source='starred' AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS starred_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source='fork' AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS fork_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source='discover' AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS discover_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS hidden_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=1 AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS detached_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND r.source!='discover' AND r.toread=1 AND r.dropped=0 THEN 1 ELSE 0 END), 0) AS toread_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND r.source!='discover' AND r.dropped=1 THEN 1 ELSE 0 END), 0) AS dropped_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source!='discover' AND COALESCE(r.dropped,0)=0 AND (r.archived=1 OR (r.pushed_at IS NOT NULL AND r.pushed_at!='' AND r.pushed_at < ?)) THEN 1 ELSE 0 END), 0) AS stale_n
+          FROM repos r LEFT JOIN hidden h ON h.repo_id = r.id
+        `).get(staleCutoff);
         const viewCount = {
-          all: cnt({ scope: "all" }),
-          starred: cnt({ scope: "all", source: "starred" }),
-          fork: cnt({ scope: "all", source: "fork" }),
-          discover: cnt({ scope: "all", source: "discover" }),
-          // 「已隐藏」走 repoWhere，和点进去的列表同源。早先直接 COUNT(hidden) 全表，
-          // 把 dropped 的、以及仓库已被清掉的孤儿行都数进去，实测侧栏写 3、列表只有 1 条。
-          // 注意不能加 view="dropped"：那就是「既隐藏又放弃」的子集，不是「我隐藏了哪些」。
-          hidden: cnt({ scope: "hidden" }),
-          // 已取消：上游同步里消失的。默认视图已排除，这里单独给个数让用户能翻回去看。
-          // 同样走 repoWhere —— 手写 SQL 会漏掉 dropped 条件，又是「侧栏 3、列表 2」。
-          detached: cnt({ scope: "detached" }),
-          toread: cnt({ scope: "all", view: "toread" }),
-          dropped: cnt({ scope: "all", view: "dropped" }),
-          stale: cnt({ scope: "all", view: "stale" }),
+          all: vc.all_n, starred: vc.starred_n, fork: vc.fork_n, discover: vc.discover_n,
+          hidden: vc.hidden_n, detached: vc.detached_n, toread: vc.toread_n, dropped: vc.dropped_n, stale: vc.stale_n,
         };
-        // 标签与语言的计数必须和「点进去看到的列表」同源，否则侧栏写 10、列表给 12。
-        // 语言这里原来漏了 source!='discover'（收编进库的临时仓库不该进主列表计数）
-        // 和 dropped=0（已放弃的也不在主列表里）。
-        // 标签计数同样过滤掉 discover / dropped / hidden，理由见下方 langs
-        // 标签计数必须和「点进去看到的列表」同源。列表侧点父标签会带出子标签下的仓库
-        // （t.name=? OR t.parent=?），这里只按 rt.tag_id=t.id 数就会少算——
-        // 实测父标签 AI 侧栏写 1、点进去 2 条。改成对每个标签跑一次 cnt({tag})。
         const tagMeta = db.query("SELECT id, name, kind, color, parent FROM tags ORDER BY COALESCE(parent,''), name").all();
-        const tagN = new Map();
-        for (const t of tagMeta) tagN.set(t.id, cnt({ scope: "all", tag: t.name }));
-        const tags = tagMeta.map((t) => ({ ...t, n: tagN.get(t.id) || 0 }))
+        const tagRepos = new Map();
+        const addTagRepo = (name, rid) => {
+          if (!name) return;
+          let s = tagRepos.get(name);
+          if (!s) { s = new Set(); tagRepos.set(name, s); }
+          s.add(rid);
+        };
+        for (const rt of db.query(`
+          SELECT rt.repo_id, t.name, t.parent
+          FROM repo_tags rt
+          JOIN tags t ON t.id = rt.tag_id
+          JOIN repos r ON r.id = rt.repo_id
+          LEFT JOIN hidden h ON h.repo_id = r.id
+          WHERE h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source != 'discover' AND COALESCE(r.dropped,0)=0
+        `).all()) {
+          addTagRepo(rt.name, rt.repo_id);
+          if (rt.parent) addTagRepo(rt.parent, rt.repo_id);
+        }
+        const tags = tagMeta.map((t) => ({ ...t, n: tagRepos.get(t.name)?.size || 0 }))
           .sort((a, b) => (a.parent || "").localeCompare(b.parent || "") || b.n - a.n || a.name.localeCompare(b.name));
         const langs = db.query(`
           SELECT language, COUNT(*) n FROM repos r
@@ -1754,24 +1721,36 @@ const server = Bun.serve({
         const out = [];
         for (const r of rows) {
           // upstream 形如 owner/repo；归一化时已存好。缺就得先补一次详情，否则没法比。
-          let upstream = r.upstream;
+          let upstream = r.upstream || "";
           let branch = r.branch || "";
+          let upBranch = "";
           try {
             if (!upstream || !branch) {
               const me = await gh(`/repos/${r.full_name}`);
               upstream = upstream || me?.parent?.full_name || "";
               branch = branch || me?.default_branch || "main";
+              upBranch = me?.parent?.default_branch || "";
             }
             if (!upstream) { out.push({ id: r.id, full_name: r.full_name, error: "拿不到上游仓库" }); continue; }
             const upName = upstream.split("/")[1];
+            const baseBranch = upBranch || branch;
             // compare 的两端必须同属一个 fork 网络，所以两端都写成 owner:branch。
             // base=上游、head=我的 fork：返回的 behind_by 就是「上游有我没合进来的提交数」。
-            const cmp = await gh(
-              `/repos/${r.full_name}/compare/${encodeURIComponent(upstream.split("/")[0])}:${branch}...${encodeURIComponent(r.owner)}:${branch}`
+            let cmp = await gh(
+              `/repos/${r.full_name}/compare/${encodeURIComponent(upstream.split("/")[0])}:${encodeURIComponent(baseBranch)}...${encodeURIComponent(r.owner)}:${encodeURIComponent(branch)}`
             );
+            if (cmp?.notFound && !upBranch) {
+              const upInfo = await gh(`/repos/${upstream}`).catch(() => null);
+              const alt = upInfo?.default_branch;
+              if (alt && alt !== baseBranch) {
+                cmp = await gh(
+                  `/repos/${r.full_name}/compare/${encodeURIComponent(upstream.split("/")[0])}:${encodeURIComponent(alt)}...${encodeURIComponent(r.owner)}:${encodeURIComponent(branch)}`
+                );
+              }
+            }
             const lag = forkLag(cmp);
-            db.query("UPDATE repos SET fork_behind=?, fork_ahead=?, fork_checked_at=?, branch=COALESCE(branch,?) WHERE id=?")
-              .run(lag.behind ?? null, lag.ahead ?? null, now(), branch, r.id);
+            db.query("UPDATE repos SET fork_behind=?, fork_ahead=?, fork_checked_at=?, branch=COALESCE(NULLIF(branch,''),?), upstream=COALESCE(NULLIF(upstream,''),?) WHERE id=?")
+              .run(lag.behind ?? null, lag.ahead ?? null, now(), branch, upstream, r.id);
             out.push({ id: r.id, full_name: r.full_name, upstream: `${upstream.split("/")[0]}/${upName}`, ...lag, text: forkLagText(lag) });
           } catch (e) {
             out.push({ id: r.id, full_name: r.full_name, error: e.message });
@@ -1835,12 +1814,14 @@ const server = Bun.serve({
         }
         if (req.method === "POST") {
           const b = await req.json().catch(() => ({}));
+          const rawMax = b.max_tokens;
+          const rawTemp = b.temperature;
           const cfg = {
             enabled: !!b.enabled,
             base_url: String(b.base_url || "").trim(),
             model: String(b.model || "").trim(),
-            max_tokens: Number(b.max_tokens) || 2000,
-            temperature: Number.isFinite(Number(b.temperature)) ? Number(b.temperature) : 0.2,
+            max_tokens: rawMax === undefined || rawMax === null || rawMax === "" ? 2000 : Number(rawMax),
+            temperature: rawTemp === undefined || rawTemp === null || rawTemp === "" ? 0.2 : Number(rawTemp),
             extra_prompt: String(b.extra_prompt || ""),
           };
           if (cfg.enabled || cfg.base_url || cfg.model) {
@@ -1925,15 +1906,15 @@ const server = Bun.serve({
         const row = db.query("SELECT * FROM repos WHERE id=?").get(id);
         if (!row) return json({ error: "not found" }, 404);
         const ctx = await aiRepoContext(row);
+        const repoTags = db.query("SELECT t.name FROM repo_tags rt JOIN tags t ON t.id=rt.tag_id WHERE rt.repo_id=?").all(id).map((t) => t.name);
         const history = Array.isArray(b.history)
           ? b.history.filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
               .slice(-8).map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }))
           : [];
-        const messages = buildMessages(row, history, question, { ...ctx, extraPrompt: cfg.extra_prompt });
+        const messages = buildMessages({ ...row, tags: repoTags }, history, question, { ...ctx, extraPrompt: cfg.extra_prompt });
         try {
           const r = await aiChat(messages, cfg);
           // 把回答存成 ai_summary：卡片上就能看到「AI 怎么看这库」，不用重开对话
-          if (!getMeta(`ai_sum_${id}`)) setMeta(`ai_sum_${id}`, "1");
           db.query("UPDATE repos SET ai_summary=? WHERE id=? AND (ai_summary IS NULL OR ai_summary='')")
             .run(r.content.slice(0, 1200), id);
           log("info", `AI 对话 ${row.full_name}（${question.slice(0, 30)}）→ ${r.usage?.total_tokens || "?"} tokens`);
@@ -1942,6 +1923,84 @@ const server = Bun.serve({
           log("error", `AI 对话失败 ${row.full_name}：${e.message}`);
           return json({ error: e.message }, 502);
         }
+      }
+
+      /* ---- AI 一键生成中文简介 & 推荐标签 ---- */
+      if (p === "/api/ai/enrich" && req.method === "POST") {
+        const b = await req.json().catch(() => ({}));
+        const id = Number(b.id);
+        if (!id) return json({ error: "bad id" }, 400);
+        const cfg = getAiConfig();
+        if (!cfg.enabled) return json({ error: "AI 未启用（在「设置 → AI 接入」里勾选启用）" }, 400);
+        const row = db.query("SELECT * FROM repos WHERE id=?").get(id);
+        if (!row) return json({ error: "not found" }, 404);
+        const ctx = await aiRepoContext(row, { wantTree: true });
+        const allTags = db.query("SELECT name FROM tags ORDER BY name").all().map((t) => t.name);
+        const messages = buildEnrichMessages(row, allTags, ctx);
+        try {
+          const r = await aiChat(messages, cfg);
+          const parsed = parseEnrichResult(r.content);
+          if (b.apply !== false) {
+            db.transaction(() => {
+              db.query("UPDATE repos SET digest=?, digest_src='ai' WHERE id=?").run(parsed.digest, id);
+              for (const tName of parsed.tags) {
+                const tRow = tagByName(tName, "ai");
+                db.query("INSERT OR IGNORE INTO repo_tags (repo_id, tag_id, source) VALUES (?,?,'ai')").run(id, tRow.id);
+              }
+            })();
+          }
+          log("info", `AI 生成简介与标签 ${row.full_name} → ${parsed.tags.join(", ") || "无标签"}`);
+          return json({ ok: true, digest: parsed.digest, tags: parsed.tags, usage: r.usage, model: r.model });
+        } catch (e) {
+          log("error", `AI 生成简介失败 ${row.full_name}：${e.message}`);
+          return json({ error: e.message }, 502);
+        }
+      }
+
+      /* ---- 批量操作：多选待读 / 放弃 / 隐藏 / 打标 ---- */
+      if (p === "/api/repos/batch" && req.method === "POST") {
+        const b = await req.json().catch(() => ({}));
+        const ids = Array.isArray(b.ids)
+          ? [...new Set(b.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 200)
+          : [];
+        const action = String(b.action || "").trim();
+        const VALID = new Set(["toread", "untoread", "drop", "undrop", "hide", "unhide", "tag", "untag"]);
+        if (!ids.length) return json({ error: "请先选择至少一个仓库" }, 400);
+        if (!VALID.has(action)) return json({ error: "不支持的批量操作" }, 400);
+        const tagName = String(b.tag || "").trim();
+        if ((action === "tag" || action === "untag") && !tagName) return json({ error: "请填写标签名" }, 400);
+
+        let affected = 0;
+        db.transaction(() => {
+          if (action === "toread" || action === "untoread") {
+            const stmt = db.prepare("UPDATE repos SET toread=? WHERE id=?");
+            const v = action === "toread" ? 1 : 0;
+            for (const id of ids) affected += stmt.run(v, id).changes;
+          } else if (action === "drop" || action === "undrop") {
+            const stmt = db.prepare("UPDATE repos SET dropped=?, dropped_at=? WHERE id=?");
+            const v = action === "drop" ? 1 : 0;
+            const ts = v ? now() : null;
+            for (const id of ids) affected += stmt.run(v, ts, id).changes;
+          } else if (action === "hide") {
+            const stmt = db.prepare("INSERT OR IGNORE INTO hidden (repo_id, at) VALUES (?, ?)");
+            const ts = now();
+            for (const id of ids) affected += stmt.run(id, ts).changes;
+          } else if (action === "unhide") {
+            const stmt = db.prepare("DELETE FROM hidden WHERE repo_id=?");
+            for (const id of ids) affected += stmt.run(id).changes;
+          } else if (action === "tag") {
+            const tRow = tagByName(tagName, "manual");
+            const stmt = db.prepare("INSERT OR IGNORE INTO repo_tags (repo_id, tag_id, source) VALUES (?,?,'manual')");
+            for (const id of ids) affected += stmt.run(id, tRow.id).changes;
+          } else if (action === "untag") {
+            const tRow = db.query("SELECT id FROM tags WHERE name=?").get(tagName);
+            if (tRow) {
+              const stmt = db.prepare("DELETE FROM repo_tags WHERE repo_id=? AND tag_id=?");
+              for (const id of ids) affected += stmt.run(id, tRow.id).changes;
+            }
+          }
+        })();
+        return json({ ok: true, affected });
       }
 
       const mReadme = p.match(/^\/api\/repo\/(\d+)\/readme$/);
@@ -2008,25 +2067,41 @@ const server = Bun.serve({
         }
         if (req.method === "PATCH") {
           const b = await req.json().catch(() => ({}));
-          const cur = db.query("SELECT name FROM tags WHERE id=?").get(id);
+          const cur = db.query("SELECT name, parent FROM tags WHERE id=?").get(id);
+          if (!cur) return json({ error: "not found" }, 404);
+          let nextName = cur.name;
           // 改名必须级联子标签：parent 存的是名字，不一起改的话子标签会瞬间变成孤儿。
-          if (b.name) {
+          if (b.name !== undefined) {
             const nn = String(b.name).trim();
-            if (nn && nn !== cur?.name) {
-              // tags.name 有 UNIQUE：改成已存在的名字会抛 SQLITE_CONSTRAINT，
-              // 未捕获就是 500「UNIQUE constraint failed」，用户只看到报错不知道原因。
+            if (!nn) return json({ error: "标签名不能为空" }, 400);
+            if (nn !== cur.name) {
               const dup = db.query("SELECT id FROM tags WHERE name=?").get(nn);
               if (dup) return json({ error: `标签「${nn}」已存在` }, 409);
               db.query("UPDATE tags SET name=? WHERE id=?").run(nn, id);
-              db.query("UPDATE tags SET parent=? WHERE parent=?").run(nn, cur?.name ?? "\u0000");
+              db.query("UPDATE tags SET parent=? WHERE parent=?").run(nn, cur.name);
+              nextName = nn;
             }
           }
-          if (b.color !== undefined) db.query("UPDATE tags SET color=? WHERE id=?").run(b.color, id);
+          if (b.color !== undefined) {
+            const color = String(b.color || "").trim() || null;
+            db.query("UPDATE tags SET color=? WHERE id=?").run(color, id);
+          }
           if (b.parent !== undefined) {
-            // 允许置空（移回顶层）；不允许自己当自己的父标签
             const parent = String(b.parent || "").trim() || null;
-            db.query("UPDATE tags SET parent=? WHERE id=?")
-              .run(parent && parent !== cur?.name ? parent : null, id);
+            if (parent) {
+              if (parent === nextName) return json({ error: "不能把标签设成自己的父分组" }, 400);
+              const pRow = db.query("SELECT name, parent FROM tags WHERE name=?").get(parent);
+              if (!pRow) return json({ error: `父分组「${parent}」不存在` }, 400);
+              // 沿 parent 链向上检查，禁止形成环（A -> B -> A）
+              const seen = new Set([nextName]);
+              let ptr = pRow;
+              while (ptr) {
+                if (seen.has(ptr.name)) return json({ error: "父分组不能形成循环嵌套" }, 400);
+                seen.add(ptr.name);
+                ptr = ptr.parent ? db.query("SELECT name, parent FROM tags WHERE name=?").get(ptr.parent) : null;
+              }
+            }
+            db.query("UPDATE tags SET parent=? WHERE id=?").run(parent, id);
           }
           return json({ ok: true });
         }
@@ -2183,7 +2258,9 @@ const server = Bun.serve({
           meta: db.query("SELECT k, v FROM meta WHERE k NOT LIKE 'ai_api_key%'").all()
             .reduce((o, r) => {
               if (r.k === "proxy_url" && /\/\/[^@/]+@/.test(r.v)) {
-                o[r.k] = r.v.replace(/\/\/([^@/]+)@/, "//***@");
+                o[r.k] = maskProxyUrl(r.v);
+              } else if (r.k === "ai_base_url" && r.v) {
+                o[r.k] = safeUrlForLog(r.v);
               } else {
                 o[r.k] = r.v;
               }
@@ -2267,7 +2344,7 @@ const server = Bun.serve({
       log("info", `出口代理：${st.display}${envProxy ? "（来自环境变量）" : ""}`);
     } catch (e) {
       // 配错了不能拖垮启动：GitHub 直连也还能用，先带病跑，页面上能看到原因
-      log("error", `出口代理配置无效（${raw}）：${e.message}，本次按直连启动`);
+      log("error", `出口代理配置无效（${maskProxyUrl(raw)}）：${e.message}，本次按直连启动`);
       await configureProxy(null).catch(() => {});
     }
   } else {

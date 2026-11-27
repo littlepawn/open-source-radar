@@ -59,16 +59,16 @@ const state = {
   // showView 里找不到对应面板，整页 hidden 全白。
   filter: "",
   q: "",
-  tag: "",
+  tags: [],
   lang: "",
   sort: "stars",
   items: [],
-  tags: [],
+  allTags: [],
   status: null,
+  batchMode: false,
+  selected: new Set(),
   // 标签 / 语言是否展开。默认折叠——标签会随同步越攒越多，
   // 全铺开会把同步按钮和用户信息挤出侧栏。选择记在 localStorage。
-  // 这三处都在模块顶层同步读：一旦 localStorage 不可用（Safari 无痕、站点禁用、
-  // 隐私插件），异常发生在事件注册之前，整页就是一个死的空壳。包一层兜住。
   openTags: lsGet("radar-open-tags") === "1",
   openLangs: lsGet("radar-open-langs") === "1",
 };
@@ -94,9 +94,11 @@ function applyClamp(listSel, btnSel, open, label) {
 }
 // 折叠时把选中的那个提到最前，否则用户以为筛选没生效。
 // 标签和语言都走这里：后端按热度/inclusion 排序，选中的多半排在很后面。
-function activeFirst(rows, key, name, open) {
+function activeFirst(rows, key, selected, open) {
   if (open) return rows;
-  return [...rows.filter((r) => r[key] === name), ...rows.filter((r) => r[key] !== name)];
+  const set = new Set(Array.isArray(selected) ? selected : selected ? [selected] : []);
+  if (!set.size) return rows;
+  return [...rows.filter((r) => set.has(r[key])), ...rows.filter((r) => !set.has(r[key]))];
 }
 
 // 设置页的跳转条：按现存 .set-sec 的 data-nav 生成。只有一节时整条不显示，
@@ -154,31 +156,29 @@ function renderSide() {
     }
   }
   const tags = st.tags || [];
-  state.tags = tags;
+  state.allTags = tags;
   $("#tagCount").textContent = tags.length ? `${tags.length}` : "";
-  const maxN = Math.max(1, ...tags.map((t) => t.n));
-  // 两级标签：后端已按「父在前、子紧随」排好序，这里只加缩进。
-  // 子标签的 n 是它自己挂的仓库数，不含父标签的——点父标签时后端会把子标签一起算进去。
-  // 折叠时当前选中的那个必须露头（它多半排在很后面），放到最前。
-  const tagRows = activeFirst(tags.filter((t) => t.n > 0), "name", state.tag, state.openTags);
+  const tagRows = activeFirst(tags.filter((t) => t.n > 0), "name", state.tags, state.openTags);
   $("#tagList").innerHTML = tagRows
     .map((t) => {
       const child = t.parent ? " chip-sub" : "";
       const title = t.parent ? ` title="属于「${esc(t.parent)}」"` : "";
-      const on = t.name === state.tag ? " active" : "";
-      return `<button class="chip${child}${on}" data-tag="${esc(t.name)}"${title}
-        ${t.color ? `data-color="${esc(t.color)}"` : ""}>${esc(t.name)}<b>${t.n}</b></button>`;
+      const on = state.tags.includes(t.name) ? " active" : "";
+      const tone = t.color ? ` data-tone="${esc(t.color)}"` : "";
+      return `<button class="chip${child}${on}" data-tag="${esc(t.name)}"${title}${tone}>${esc(t.name)}<b>${t.n}</b></button>`;
     })
     .join("") || `<span class="minihint">同步后自动归类</span>`;
   // 语言不再在渲染时截掉尾巴：先全摆出来，由下方 applyClamp 决定露多少。
-  // 原来固定 slice(0,14)，第 15 种语言永远点不到。
   const langRows = activeFirst(st.langs || [], "language", state.lang, state.openLangs);
   $("#langList").innerHTML = langRows
     .map((l) => `<button class="chip ${state.lang === l.language ? "active" : ""}" data-lang="${esc(l.language)}">${esc(l.language)}<b>${l.n}</b></button>`)
     .join("");
   applyClamp("#tagList", "#tagMore", state.openTags, "标签");
   applyClamp("#langList", "#langMore", state.openLangs, "语言");
+  const dl = $("#batchTagOptions");
+  if (dl) dl.innerHTML = tags.map((t) => `<option value="${esc(t.name)}"></option>`).join("");
   updateSyncUI();
+  syncSideScroll();
 }
 
 /* ---------------- 同步态：顶部进度条 + 按钮转圈 + 进度文字
@@ -259,22 +259,24 @@ function flashGbar(err) {
 function cardHTML(r, ctx = "repo") {
   const tags = r.tags || r.tag_names?.split("|") || [];
   const digest = r.digest || "";
-  const [head, tail] = digest.split("\n");
+  const [head] = digest.split("\n");
   const hidden = r.hidden ? " · 已隐藏" : "";
-  return `<article class="card" data-id="${esc(r.id)}" data-ctx="${ctx}">
+  const isSel = state.batchMode && state.selected.has(r.id);
+  const href = safeUrl(r.html_url) || "#";
+  return `<article class="card${state.batchMode ? " batch-mode" : ""}${isSel ? " selected" : ""}" data-id="${esc(r.id)}" data-ctx="${ctx}">
+    ${state.batchMode ? `<span class="batch-check" aria-hidden="true">${isSel ? "✓" : ""}</span>` : ""}
     <div class="name">
-      <a href="${esc(r.html_url)}" target="_blank" rel="noreferrer" title="${esc(r.full_name)}" data-stop>${esc(r.name || r.full_name.split("/")[1])}</a>
+      <a href="${esc(href)}" target="_blank" rel="noreferrer" title="${esc(r.full_name)}" data-stop>${esc(r.name || r.full_name.split("/")[1])}</a>
       <span class="owner">${esc(r.owner || r.full_name.split("/")[0])}</span>
       ${r.source === "fork" || r.fork ? '<span class="badge fork">fork</span>' : ""}
       ${r.archived || r.arch ? '<span class="badge arch">归档</span>' : ""}
-      ${r.language ? `<span class="badge">${esc(r.language)}</span>` : ""}
       ${hidden ? '<span class="badge arch">隐藏</span>' : ""}
       ${r.toread ? '<span class="badge todo">待读</span>' : ""}
       ${r.dropped ? '<span class="badge arch">已放弃</span>' : ""}
       ${r.detached ? '<span class="badge arch" title="同步时上游已无此仓库（取消 star / 仓库被删）">已取消</span>' : ""}
       ${r.fork_behind > 0 ? `<span class="badge warn" title="上游有 ${r.fork_behind} 个提交没合进来">落后 ${r.fork_behind}</span>` : ""}
     </div>
-    ${head ? `<div class="digest">${esc(head)}${tail ? `<span class="stat">${esc(tail)}</span>` : ""}</div>`
+    ${head ? `<div class="digest">${esc(head)}</div>`
            : `<div class="desc">${esc(r.description || "（无描述）")}</div>`}
     ${r.note ? `<div class="note" title="我的备注">✎ ${esc(r.note)}</div>` : ""}
     ${tags.length ? `<div class="rowtags">${tags.map((t) => `<button class="chip" data-tag="${esc(t)}" data-stop>${esc(t)}</button>`).join("")}</div>` : ""}
@@ -307,31 +309,26 @@ function emptyText() {
   if (state.filter === "dropped") return "还没有放弃过的仓库。详情里点「放弃」表示不再关注，它不会删掉 star。";
   if (state.filter === "stale") return "没有半年没推送的仓库，挺健康。";
   if (state.q) return `没有匹配「${state.q}」的仓库。换个关键词，或清空搜索。`;
-  if (state.tag) return `标签「${state.tag}」下还没有仓库。`;
+  if (state.tags.length) return `标签「${state.tags.join(" + ")}」下还没有仓库。`;
   if (state.lang) return `没有用 ${state.lang} 写的仓库。`;
   if (n.all === 0) return "还没有仓库。先点左下角「同步 GitHub」。";
   return "没有匹配结果。";
 }
 
 /* ---------------- 列表 */
-// 列表请求的序号。搜索框防抖 220ms 挡不住慢请求乱序：
-// 输入 a→ab→abc 三次并发，ab 晚返回就会把 abc 的结果覆盖掉，
-// 而搜索框里明明写着 abc。侧栏连点两下也是同一个问题。
 let listSeq = 0;
 async function loadRepos() {
   const mySeq = ++listSeq;
-  const q = new URLSearchParams({ q: state.q, source: state.scope, tag: state.tag, lang: state.lang, sort: state.sort });
+  const q = new URLSearchParams({ q: state.q, source: state.scope, tags: state.tags.join(","), lang: state.lang, sort: state.sort });
   if (state.scope === "hidden") q.set("source", "hidden");
   if (state.scope === "discover") q.set("source", "discover");
   if (state.scope === "detached") q.set("source", "detached");
-  // 待读 / 停滞 / 已放弃：走服务端的 view 过滤，不在这儿再筛一遍
   if (state.filter) q.set("view", state.filter);
+  $("#crumb").innerHTML = "加载中…";
   let d;
   try {
     d = await api("/api/repos?" + q.toString());
   } catch (e) {
-    // 列表请求失败（服务端重启、断网、会话过期）之前是静默 promise rejection：
-    // #cards 停在旧内容、搜索框像没反应。至少要说一句，并把旧列表清掉免得误会。
     if (mySeq !== listSeq) return;
     $("#cards").innerHTML = "";
     const box = $("#empty");
@@ -339,22 +336,29 @@ async function loadRepos() {
     box.textContent = "加载失败：" + e.message + "（服务端可能正在重启，稍后刷新）";
     return;
   }
-  if (mySeq !== listSeq) return;   // 已经有更新的请求了，这份结果作废
+  if (mySeq !== listSeq) return;
   state.items = d.items || [];
   $("#cards").innerHTML = state.items.map((r) => cardHTML(r)).join("");
   const empty = $("#empty");
   empty.hidden = state.items.length > 0;
   if (!empty.hidden) empty.textContent = emptyText();
   const bits = [`<b>${state.items.length}</b> 个仓库`];
-  const SCOPE_LABEL = { detached: "已取消" };
-  if (SCOPE_LABEL[state.scope]) bits.push(`<b>${SCOPE_LABEL[state.scope]}</b>（上游已无，同步后仍找得到）`);
+  const SCOPE_LABEL = {
+    starred: "我 Star 的",
+    fork: "我的 Fork",
+    hidden: "已隐藏",
+    discover: "发现过的",
+    detached: "已取消（上游已无，同步后仍找得到）",
+  };
+  if (SCOPE_LABEL[state.scope]) bits.push(`<b>${SCOPE_LABEL[state.scope]}</b>`);
   const FILTER_LABEL = { toread: "待读队列", stale: "停滞超半年", dropped: "已放弃" };
   if (state.filter) bits.push(`视图 <b>${FILTER_LABEL[state.filter] || state.filter}</b>`);
-  if (state.tag) bits.push(`标签 <b>${esc(state.tag)}</b>`);
+  if (state.tags.length) bits.push(`标签 ${state.tags.map((t) => `<b>${esc(t)}</b>`).join(" + ")}`);
   if (state.lang) bits.push(`语言 <b>${esc(state.lang)}</b>`);
   if (state.q) bits.push(`关键词 <b>${esc(state.q)}</b>`);
   if (state.status?.releases_checked_at) bits.push(`版本检查 ${ago(state.status.releases_checked_at)}`);
   $("#crumb").innerHTML = bits.join(" · ");
+  updateBatchUI();
 }
 
 /* 发现 / 新版本 / 清理三个加载器各自的请求序号（晚到的旧响应作废） */
@@ -378,29 +382,30 @@ async function openRepo(id) {
   }
   if (mySeq !== drawerSeq) return;   // 期间又点了别的仓库，这次的结果作废
   const tags = (r.tags || []).map((t) => t.name);
-  const allTags = state.tags.map((t) => t.name);
+  const allTags = state.allTags.map((t) => t.name);
   const topics = parseTopics(r.topics);
+  const aiOff = !!state.status && !state.status.ai_enabled;
+  const repoHref = safeUrl(r.html_url) || "#";
   $("#drawerContent").innerHTML = `
     <div class="dtop">
-    <h2><a href="${esc(r.html_url)}" target="_blank" rel="noreferrer">${esc(r.full_name)}</a></h2>
+    <h2><a href="${esc(repoHref)}" target="_blank" rel="noreferrer">${esc(r.full_name)}</a></h2>
     <div class="meta">⭐ ${fmt(r.stars)} · ⑂ ${fmt(r.forks)} · ${esc(r.language || "—")} · ${esc(r.license || "无协议")}
       · 最后推送 ${ago(r.pushed_at)}${r.archived ? " · 已归档" : ""}${r.upstream ? ` · fork 自 <a href="https://github.com/${esc(r.upstream)}" target="_blank" rel="noreferrer">${esc(r.upstream)}</a>` : ""}${safeUrl(r.homepage) ? ` · <a href="${esc(safeUrl(r.homepage))}" target="_blank" rel="noreferrer">主页</a>` : ""}</div>
     ${statusLine(r)}
     </div>
-    <!-- 分段条吸顶：README 动辄几千行，把「问 AI」放在最下面等于逼用户滑到底。
-         改成三段平级，README 单独一页，AI 单独一页，谁长都不影响另一个。 -->
     <div class="dtabs" role="tablist">
       <button class="dtab" type="button" role="tab" data-dtab="overview">概览</button>
       <button class="dtab" type="button" role="tab" data-dtab="readme">README</button>
       <button class="dtab" type="button" role="tab" data-dtab="ai">问 AI</button>
     </div>
-    <section class="dpage" data-dpage="overview">
+    <section class="dpage" data-dpage="overview" role="tabpanel">
     <div class="sec">
       <label>我的中文简介（保存后不会被自动规则覆盖）</label>
       <textarea id="digEdit">${esc(r.digest || "")}</textarea>
       <div class="btnrow">
         <button class="primary" id="digSave">保存简介</button>
         <button class="ghost" id="digRule">用规则重算</button>
+        <button class="ghost" id="digAi"${aiOff ? ' disabled title="请先在「设置 → AI 接入」启用 AI"' : ""}>✦ AI 生成简介与标签</button>
       </div>
     </div>
     <div class="sec">
@@ -466,6 +471,25 @@ async function openRepo(id) {
   $("#digRule").onclick = async () => {
     const guess = rulePreview(r, topics);
     $("#digEdit").value = guess;
+  };
+  $("#digAi").onclick = async () => {
+    const btn = $("#digAi");
+    btn.disabled = true;
+    btn.textContent = "AI 生成中…";
+    try {
+      const d = await api("/api/ai/enrich", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: r.id, apply: true }),
+      });
+      toast(`已生成简介${d.tags?.length ? `与标签：${d.tags.join("、")}` : ""}`);
+      await openRepo(r.id);
+      await refresh(false);
+    } catch (e) {
+      toast("AI 生成失败：" + e.message, true);
+      btn.disabled = false;
+      btn.textContent = "✦ AI 生成简介与标签";
+    }
   };
   $("#tagEditor").onclick = async (e) => {
     const b = e.target.closest("[data-tag2]");
@@ -571,6 +595,10 @@ async function openRepo(id) {
       $("#aiChatHint").textContent = d.usage ? `本次 ${d.usage.total_tokens} tokens · ${d.model}` : "";
       box.scrollTop = box.scrollHeight;
     } catch (e) {
+      if (aiState.repoId !== r.id) return;
+      if (aiState.history.length && aiState.history[aiState.history.length - 1].role === "user") {
+        aiState.history.pop();
+      }
       box.querySelector(".pending")?.remove();
       box.insertAdjacentHTML("beforeend", `<div class="msg err">失败：${esc(e.message)}</div>`);
       $("#aiChatHint").textContent = "";
@@ -821,7 +849,9 @@ async function loadDiscover() {
 }
 
 /* ---------------- 新版本 */
+let releasesSeq = 0;
 async function loadReleases(check) {
+  const mySeq = ++releasesSeq;
   if (check) {
     $("#relGo").disabled = true;
     $("#relHint").textContent = "检查中（每个项目一次 API 调用）…";
@@ -831,30 +861,33 @@ async function loadReleases(check) {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ limit: 25 }),
       });
+      if (mySeq !== releasesSeq) return;
       $("#relHint").textContent = `检查 ${r.checked} 个，发现 ${r.changed} 个新版本`;
     } catch (e) {
+      if (mySeq !== releasesSeq) return;
       $("#relHint").textContent = "失败：" + e.message;
     }
     $("#relGo").disabled = false;
   }
-  // 列表请求原先在 try 之外：check 成功、list 失败时 #relHint 还显示「发现 0 个」，
-  // 而列表停在旧内容，读起来像成功。
   let list;
   try {
     list = await api("/api/releases");
   } catch (e) {
+    if (mySeq !== releasesSeq) return;
     $("#relHint").textContent = "列表读取失败：" + e.message;
     return;
   }
+  if (mySeq !== releasesSeq) return;
   $("#relList").innerHTML = list.length
     ? list.map((r) => {
-        const topics = parseTopics(r.topics);
+        const href = safeUrl(r.html_url) || "#";
+        const relHref = safeUrl(r.url) || "#";
         return `<article class="card" data-id="${esc(r.id)}" data-ctx="repo">
-          <div class="name"><a href="${esc(r.html_url)}" target="_blank" rel="noreferrer" data-stop>${esc(r.full_name)}</a>
+          <div class="name"><a href="${esc(href)}" target="_blank" rel="noreferrer" data-stop>${esc(r.full_name)}</a>
             <span class="badge">${esc(r.tag || "")}</span></div>
           <div class="desc">${esc(r.name || "")}</div>
           <div class="digest">发布于 ${ago(r.published_at)}<span class="stat">★ ${fmt(r.stars)}</span></div>
-          <div class="foot"><a href="${esc(r.url)}" target="_blank" rel="noreferrer" class="link">打开 Release</a><span class="sp"></span>
+          <div class="foot"><a href="${esc(relHref)}" target="_blank" rel="noreferrer" class="link">打开 Release</a><span class="sp"></span>
           <button class="act" data-act="open">详情</button></div>
         </article>`;
       }).join("")
@@ -876,10 +909,10 @@ async function loadStale() {
   }
 }
 
+let cleanupSeq = 0;
 async function loadCleanup(run) {
+  const mySeq = ++cleanupSeq;
   const hint = $("#cleanupHint");
-  // run=false（首次进入）也自动算一次：此前进页面只挂空列表，用户看到的
-  // 是一屏空白加一个不知道干嘛的按钮——「意义不明」主要来自这里。
   if (!run && !$("#cleanupList").children.length) run = true;
   if (run) {
     hint.textContent = "正在算…";
@@ -887,11 +920,13 @@ async function loadCleanup(run) {
   }
   try {
     const d = await api("/api/cleanup");
+    if (mySeq !== cleanupSeq) return;
     hint.textContent = `共 ${d.total} 个库，${d.count} 个进入候选`;
     $("#cleanupList").innerHTML = d.items.length
-      ? d.items.map((c) => `<article class="card" data-id="${esc(c.id)}" data-ctx="repo">
-          <div class="name"><a href="${esc(c.html_url || "#")}" target="_blank" rel="noreferrer" data-stop>${esc(c.full_name || c.id)}</a>
-            ${c.language ? `<span class="badge">${esc(c.language)}</span>` : ""}
+      ? d.items.map((c) => {
+          const href = safeUrl(c.html_url) || "#";
+          return `<article class="card" data-id="${esc(c.id)}" data-ctx="repo">
+          <div class="name"><a href="${esc(href)}" target="_blank" rel="noreferrer" data-stop>${esc(c.full_name || c.id)}</a>
             ${c.archived ? '<span class="badge arch">归档</span>' : ""}
             <span class="badge warn">${(c.signals || []).length} 条信号</span></div>
           ${c.digest ? `<div class="digest">${esc(c.digest.split("\n")[0])}</div>` : ""}
@@ -899,18 +934,18 @@ async function loadCleanup(run) {
           <div class="foot"><span>★ ${fmt(c.stars)}</span><span class="lang">${esc(c.language || "—")}</span>
             <span>最后推送 ${ago(c.pushed_at)}</span><span class="sp"></span>
             <button class="act" data-act="open">详情</button></div>
-        </article>`).join("")
+        </article>`;
+        }).join("")
       : `<div class="empty">这 ${d.total} 个库里没有同时命中两条信号的，暂时没什么可清的。</div>`;
   } catch (e) {
-    // 「失败：unknown endpoint」这种话对用户没有任何信息量——它几乎只出现在
-    // 服务端版本比页面旧（接口还没上线）时。直接说人话，原始消息挂在 title 里备查。
+    if (mySeq !== cleanupSeq) return;
     hint.textContent =
       e.message && e.message.includes("unknown endpoint")
         ? "服务端还没这个接口，重启一下服务（./start.sh）再进这页"
         : "算不出来，稍后重试";
     hint.title = e.message || "";
   } finally {
-    $("#cleanupGo").disabled = false;
+    if (mySeq === cleanupSeq) $("#cleanupGo").disabled = false;
   }
 }
 
@@ -952,10 +987,12 @@ document.addEventListener("click", async (e) => {
   //   ② 卡片 .rowtags 里的 chip（在列表里顺手筛同类，很实用，保留）
   // 而 data-stop 还挂在卡片「仓库名链接」和「↗」上 —— 那些是导航，不是标签，
   // 一律放行给后面的 openBtn / card 分支去打开详情，不能被当成筛选吞掉。
-  // 判据：tagBtn 必须落在上面两种 chip 容器之一，否则不算标签点击。
   const tagChip = tagBtn && e.target.closest("#tagList, .rowtags") ? tagBtn : null;
   if (tagChip) {
-    state.tag = state.tag === tagChip.dataset.tag ? "" : tagChip.dataset.tag;
+    const tg = tagChip.dataset.tag;
+    const idx = state.tags.indexOf(tg);
+    if (idx >= 0) state.tags.splice(idx, 1);
+    else state.tags.push(tg);
     state.view = "repos";
     showView("repos");
     await refresh();
@@ -992,7 +1029,7 @@ document.addEventListener("click", async (e) => {
   }
   if (navScope) {
     state.scope = navScope.dataset.scope;
-    state.tag = "";
+    state.tags = [];
     state.filter = "";        // 换分区时清掉待读/停滞过滤，否则列表会莫名少一半
     state.view = "repos";
     showView("repos");
@@ -1004,10 +1041,8 @@ document.addEventListener("click", async (e) => {
   }
   if (navView) {
     state.view = navView.dataset.view;
-    // 进独立面板前把列表过滤器清掉，回来时才不会带着上次的 view 参数
     state.filter = "";
-    // 抽屉里也有 data-view（比如「去配 AI」），不关抽屉的话新面板被盖在下面
-    $("#drawer").hidden = true;
+    closeDrawer();
     document.querySelectorAll("[data-filter]").forEach((b) => b.classList.remove("active"));
     showView(state.view);
     // 侧栏高亮跟着走：设置入口在侧栏底部（#setBtn），不在 nav 里，
@@ -1048,11 +1083,13 @@ document.addEventListener("click", async (e) => {
       return;
     }
     const act = quick.dataset.act;
-    const undoHint = {
-      qdrop: "放弃只是不再提醒，不会取消 star；可在「已放弃」里一键恢复。",
-      qhide: "隐藏后从列表消失，但不会取消 star；在侧栏「已隐藏」里能恢复。",
-    }[act];
-    if (undoHint && !confirm(`${row.name || row.full_name}\n\n${undoHint}\n\n确定${act === "qdrop" ? "标记放弃" : "隐藏"}吗？`)) return;
+    const confirmMsg =
+      act === "qdrop" && !row.dropped
+        ? "放弃只是不再提醒，不会取消 star；可在「已放弃」里一键恢复。\n\n确定标记放弃吗？"
+        : act === "qhide" && !row.hidden
+          ? "隐藏后从列表消失，但不会取消 star；在侧栏「已隐藏」里能恢复。\n\n确定隐藏吗？"
+          : "";
+    if (confirmMsg && !confirm(`${row.name || row.full_name}\n\n${confirmMsg}`)) return;
     try {
       if (act === "qhide") {
         await api("/api/hide", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, hidden: !row.hidden }) });
@@ -1076,7 +1113,18 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (card && !e.target.closest("a") && !e.target.closest("[data-act]") && !e.target.closest(".chip")) {
-    openRepo(Number(card.dataset.id));
+    if (window.getSelection()?.toString()) return;
+    const id = Number(card.dataset.id);
+    if (state.batchMode && card.dataset.ctx === "repo") {
+      if (state.selected.has(id)) state.selected.delete(id);
+      else state.selected.add(id);
+      card.classList.toggle("selected", state.selected.has(id));
+      const ck = card.querySelector(".batch-check");
+      if (ck) ck.textContent = state.selected.has(id) ? "✓" : "";
+      updateBatchUI();
+      return;
+    }
+    openRepo(id);
   }
 });
 
@@ -1112,7 +1160,7 @@ $("#sort").addEventListener("change", async (e) => {
   await loadRepos();
 });
 $("#resetFilters").addEventListener("click", async () => {
-  state.q = ""; state.tag = ""; state.lang = ""; state.scope = "all"; state.filter = "";
+  state.q = ""; state.tags = []; state.lang = ""; state.scope = "all"; state.filter = "";
   $("#q").value = "";
   document.querySelectorAll("[data-scope]").forEach((b) => b.classList.toggle("active", b.dataset.scope === "all"));
   document.querySelectorAll("[data-filter]").forEach((b) => b.classList.remove("active"));
@@ -1175,7 +1223,7 @@ $("#tagMore").addEventListener("click", () => {
 $("#langMore").addEventListener("click", () => {
   state.openLangs = !state.openLangs;
   lsSet("radar-open-langs", state.openLangs ? "1" : "0");
-  applyClamp("#langList", "#langMore", state.openLangs, "语言");
+  renderSide();
 });
 $("#newTagBtn").addEventListener("click", async () => {
   const name = prompt("新建标签名（之后可在详情里把它挂到任意仓库）");
@@ -1198,18 +1246,145 @@ $("#drawer").addEventListener("click", (e) => {
   if (e.target.id === "drawer") closeDrawer();
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeDrawer();
-  if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
-    e.preventDefault();
-    $("#q").focus();
+  if (e.key === "Escape") {
+    if (!$("#tagModal").hidden) { $("#tagModal").hidden = true; return; }
+    closeDrawer();
+  }
+  if (e.key === "/" && !e.metaKey && !e.ctrlKey && $("#drawer").hidden && $("#tagModal").hidden) {
+    const tag = document.activeElement?.tagName;
+    if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+      const target = state.view === "repos" ? $("#q") : state.view === "discover" ? $("#dQ") : null;
+      if (target) { e.preventDefault(); target.focus(); }
+    }
   }
 });
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  const mc = document.querySelector('meta[name="theme-color"]');
+  if (mc) mc.content = t === "light" ? "#f4f5f7" : "#131417";
+}
 $("#themeBtn").addEventListener("click", () => {
   const cur = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  document.documentElement.dataset.theme = cur;
+  applyTheme(cur);
   lsSet("radar-theme", cur);
 });
-document.documentElement.dataset.theme = lsGet("radar-theme") || "dark";
+applyTheme(lsGet("radar-theme") || "dark");
+
+/* ---- 批量选择与操作 ---- */
+function updateBatchUI() {
+  const bar = $("#batchBar");
+  const btn = $("#batchToggle");
+  if (btn) btn.classList.toggle("active", state.batchMode);
+  if (bar) bar.hidden = !state.batchMode || state.view !== "repos";
+  const cnt = $("#batchCount");
+  if (cnt) cnt.textContent = `已选 ${state.selected.size} 项`;
+}
+function toggleBatchMode(on) {
+  state.batchMode = on !== undefined ? on : !state.batchMode;
+  if (!state.batchMode) state.selected.clear();
+  $("#cards").innerHTML = state.items.map((r) => cardHTML(r)).join("");
+  updateBatchUI();
+}
+$("#batchToggle")?.addEventListener("click", () => toggleBatchMode());
+$("#batchExit")?.addEventListener("click", () => toggleBatchMode(false));
+$("#batchAll")?.addEventListener("click", () => {
+  for (const r of state.items) state.selected.add(r.id);
+  toggleBatchMode(true);
+});
+$("#batchNone")?.addEventListener("click", () => {
+  state.selected.clear();
+  toggleBatchMode(true);
+});
+$("#batchBar")?.addEventListener("click", async (e) => {
+  const actBtn = e.target.closest("[data-batch]");
+  if (!actBtn) return;
+  const action = actBtn.dataset.batch;
+  const ids = [...state.selected];
+  if (!ids.length) { toast("请先勾选仓库", true); return; }
+  const tag = action === "tag" ? ($("#batchTagInput")?.value || "").trim() : "";
+  if (action === "tag" && !tag) { toast("请输入或选择标签名", true); return; }
+  try {
+    const d = await api("/api/repos/batch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ids, action, tag }),
+    });
+    toast(`批量操作完成（影响 ${d.affected} 条）`);
+    if (action === "tag" && $("#batchTagInput")) $("#batchTagInput").value = "";
+    state.selected.clear();
+    await refresh();
+  } catch (err) { toast("批量操作失败：" + err.message, true); }
+});
+
+/* ---- 标签管理弹窗 ---- */
+const TONE_OPTIONS = [
+  ["", "默认色"], ["blue", "蓝"], ["green", "绿"], ["amber", "琥珀"],
+  ["red", "红"], ["purple", "紫"], ["cyan", "青"],
+];
+function renderTagModal() {
+  const list = $("#tagModalList");
+  if (!list) return;
+  const tags = state.allTags || [];
+  if (!tags.length) {
+    list.innerHTML = `<div class="empty">还没有标签</div>`;
+    return;
+  }
+  list.innerHTML = tags.map((t) => {
+    const parentOpts = [`<option value="">无父分组（顶层）</option>`].concat(
+      tags.filter((p) => p.name !== t.name && p.parent !== t.name)
+        .map((p) => `<option value="${esc(p.name)}"${t.parent === p.name ? " selected" : ""}>${esc(p.name)}</option>`)
+    ).join("");
+    const toneOpts = TONE_OPTIONS.map(([v, lbl]) => `<option value="${v}"${(t.color || "") === v ? " selected" : ""}>${lbl}</option>`).join("");
+    return `<div class="tag-manage-row" data-tid="${t.id}">
+      <input type="text" class="tm-name" value="${esc(t.name)}" />
+      <select class="tm-parent" aria-label="父分组">${parentOpts}</select>
+      <select class="tm-tone" aria-label="配色">${toneOpts}</select>
+      <span class="tm-cnt">${t.n} 仓</span>
+      <span>
+        <button type="button" class="ghost tm-save">保存</button>
+        <button type="button" class="ghost tm-del">删除</button>
+      </span>
+    </div>`;
+  }).join("");
+}
+$("#manageTagsBtn")?.addEventListener("click", () => {
+  renderTagModal();
+  $("#tagModal").hidden = false;
+});
+$("#tagModalX")?.addEventListener("click", () => { $("#tagModal").hidden = true; });
+$("#tagModal")?.addEventListener("click", (e) => {
+  if (e.target.id === "tagModal") $("#tagModal").hidden = true;
+});
+$("#tagModalList")?.addEventListener("click", async (e) => {
+  const row = e.target.closest(".tag-manage-row");
+  if (!row) return;
+  const id = Number(row.dataset.tid);
+  if (e.target.closest(".tm-save")) {
+    const name = row.querySelector(".tm-name")?.value.trim();
+    const parent = row.querySelector(".tm-parent")?.value || "";
+    const color = row.querySelector(".tm-tone")?.value || "";
+    try {
+      await api(`/api/tags/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name, parent, color }),
+      });
+      toast("标签已更新");
+      await refresh(false);
+      renderTagModal();
+    } catch (err) { toast("保存失败：" + err.message, true); }
+  } else if (e.target.closest(".tm-del")) {
+    const name = row.querySelector(".tm-name")?.value.trim() || "该标签";
+    if (!confirm(`确定删除标签「${name}」吗？\n不会删除仓库本身，子标签会自动升为顶层。`)) return;
+    try {
+      await api(`/api/tags/${id}`, { method: "DELETE" });
+      state.tags = state.tags.filter((x) => x !== name);
+      toast("标签已删除");
+      await refresh();
+      renderTagModal();
+    } catch (err) { toast("删除失败：" + err.message, true); }
+  }
+});
 
 /* 同步 + SSE 进度 */
 $("#syncBtn").addEventListener("click", async () => {
@@ -1238,7 +1413,7 @@ function listenEvents() {
     if (d.type === "progress" || d.type === "done" || d.type === "hello") {
       if (state.status) {
         state.status.sync = d;
-        renderSide();
+        updateSyncUI();
       }
       if (d.type === "done") {
         flashGbar(d.error);
@@ -1270,7 +1445,7 @@ async function loadUser() {
       $("#userLogin").textContent = st.login || "已登录";
       const av = $("#userAvatar");
       av.src = st.login ? `https://github.com/${st.login}.png?size=40` : "";
-      av.style.display = st.login ? "" : "none";
+      av.hidden = !st.login;
     } else {
       box.hidden = true;
     }
@@ -1286,18 +1461,20 @@ if (logoutBtn) {
 
 // 侧栏滚动区的边界状态：滚到顶/底时摘掉那一侧的渐隐，否则两端总是灰蒙蒙一片。
 // ResizeObserver 覆盖「同步后标签变多」「窗口缩放导致换行变化」这类改高度的情况。
+function syncSideScroll() {
+  const sb = document.querySelector(".sidebody");
+  if (!sb) return;
+  const atTop = sb.scrollTop <= 1;
+  const atBottom = sb.scrollTop + sb.clientHeight >= sb.scrollHeight - 1;
+  sb.classList.toggle("at-top", atTop);
+  sb.classList.toggle("at-bottom", atBottom);
+}
 function watchSideScroll() {
   const sb = document.querySelector(".sidebody");
   if (!sb) return;
-  const sync = () => {
-    const atTop = sb.scrollTop <= 1;
-    const atBottom = sb.scrollTop + sb.clientHeight >= sb.scrollHeight - 1;
-    sb.classList.toggle("at-top", atTop);
-    sb.classList.toggle("at-bottom", atBottom);
-  };
-  sb.addEventListener("scroll", sync, { passive: true });
-  if (typeof ResizeObserver === "function") new ResizeObserver(sync).observe(sb);
-  sync();
+  sb.addEventListener("scroll", syncSideScroll, { passive: true });
+  if (typeof ResizeObserver === "function") new ResizeObserver(syncSideScroll).observe(sb);
+  syncSideScroll();
 }
 
 (async () => {

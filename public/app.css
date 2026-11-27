@@ -160,8 +160,13 @@ button { cursor: pointer; }
 .chip:hover { border-color: var(--accent); color: var(--accent); }
 .chip.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .chip.active b { color: var(--accent-fg); opacity: .7; }
-/* 用户在标签上设了颜色时用它描边；CSP 禁止内联 style，改用属性选择器消费 */
-.chip[data-color] { border-color: attr(data-color type(<color>), var(--line)); }
+/* 固定色板：取代不兼容 Safari/Firefox 的 CSS attr(data-color type(<color>))，遵守 CSP 无内联样式 */
+.chip[data-tone="blue"]   { border-color: rgba(59, 130, 246, .55); }
+.chip[data-tone="green"]  { border-color: rgba(63, 185, 80, .55); }
+.chip[data-tone="amber"]  { border-color: rgba(227, 179, 65, .6); }
+.chip[data-tone="red"]    { border-color: rgba(248, 81, 73, .55); }
+.chip[data-tone="purple"] { border-color: rgba(163, 113, 247, .55); }
+.chip[data-tone="cyan"]   { border-color: rgba(56, 189, 248, .55); }
 /* 快捷选择行（自动同步间隔等）：chip 需要可点，补 hover 光标与选中态 */
 .quickrow { display: flex; flex-wrap: wrap; gap: 6px; }
 .quickrow .chip { cursor: pointer; }
@@ -527,7 +532,7 @@ a.link { color: var(--accent-2); }
   .main { padding: 12px 12px 40px; }
   .topbar { flex-wrap: wrap; }
   #q { flex: 1 1 100%; }
-  #sort, #refreshReadme { flex: 1 1 0; }
+  #sort, #batchToggle { flex: 1 1 0; }
   .cards { grid-template-columns: 1fr; }
   .discoverbar input { min-width: 100%; }
   /* 窄屏也不换行：.meta 是 flex:1 会自动让位并截断，换行只会让少数卡片
@@ -795,3 +800,59 @@ button.link {
 .morebtn:hover { background: var(--bg-hover); color: var(--text-dim); }
 .morebtn::after { content: " ▾"; }
 .morebtn.open::after { content: " ▴"; }
+
+/* 侧栏双按钮操作组（管理 / 新建标签） */
+.sidehead-acts { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+.sidehead .tagmanage { font-size: 13px; }
+
+/* 批量多选模式与底部操作条 */
+.card.batch-mode { padding-left: 36px; position: relative; }
+.card .batch-check {
+  position: absolute; left: 12px; top: 15px; width: 16px; height: 16px;
+  border: 1px solid var(--line-2); border-radius: 4px; background: var(--bg);
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 11px; color: transparent; pointer-events: none;
+}
+.card.selected { border-color: var(--accent); background: rgba(138, 180, 248, .08); }
+.card.selected .batch-check { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+
+.batchbar {
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 25;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: calc(100vw - 24px);
+  padding: 10px 14px; border-radius: 12px;
+  background: var(--bg-panel); border: 1px solid var(--line-2); box-shadow: 0 10px 30px rgba(0, 0, 0, .45);
+}
+.batchbar[hidden] { display: none !important; }
+.batch-count { font-size: 12.5px; color: var(--text); font-weight: 600; margin-right: 4px; }
+.batch-sep { width: 1px; height: 18px; background: var(--line); }
+.batch-input {
+  width: 140px; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); font-size: 12.5px;
+}
+
+/* 标签管理弹窗 */
+.modal {
+  position: fixed; inset: 0; z-index: 30; background: rgba(0, 0, 0, .55);
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+}
+.modal[hidden] { display: none !important; }
+.modal-card {
+  width: min(680px, 100%); max-height: 82vh; display: flex; flex-direction: column;
+  background: var(--bg-panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px;
+}
+.modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.modal-head h3 { margin: 0; font-size: 16px; }
+.modal-lead { margin-bottom: 12px; text-align: left; }
+.tag-manage-list { overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
+.tag-manage-row {
+  display: grid; grid-template-columns: 1fr 130px 96px auto auto; gap: 8px; align-items: center;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-card);
+}
+.tag-manage-row input, .tag-manage-row select {
+  padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); font-size: 12.5px; min-width: 0;
+}
+.tag-manage-row .tm-cnt { font-size: 11.5px; color: var(--text-faint); white-space: nowrap; }
+@media (max-width: 680px) {
+  .tag-manage-row { grid-template-columns: 1fr 1fr; }
+}

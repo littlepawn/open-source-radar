@@ -67,14 +67,20 @@ describe("parseProxyUrl — 只认不臆造", () => {
   });
 });
 
-// 一个极简的「代理」：http 目标回 200，用来验证桥确实把请求发到了代理而不是直连
+// 一个极简的「代理」：正确响应 CONNECT 隧道握手并回 200，用来验证桥确实把请求发到了代理而不是直连
 function fakeProxy() {
   const seen = [];
   const srv = net.createServer((s) => {
     s.on("error", () => {});
     s.once("data", (d) => {
-      seen.push(d.toString("latin1").split("\r\n")[0]);
-      s.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+      const firstLine = d.toString("latin1").split("\r\n")[0];
+      seen.push(firstLine);
+      if (firstLine.startsWith("CONNECT ")) {
+        s.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        s.once("data", () => s.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"));
+      } else {
+        s.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+      }
     });
   });
   return new Promise((res) => srv.listen(0, "127.0.0.1", () => res({ srv, seen, port: srv.address().port })));
@@ -144,5 +150,26 @@ describe("testProxy", () => {
       expect(err).toBeTruthy();
       expect(String(err.message)).toContain("502");
     } finally { srv.close(); }
+  });
+
+  test("明文 http:// 代理响应头与非 200 状态码不被双重封装", async () => {
+    const srv = net.createServer((s) => {
+      s.on("error", () => {});
+      s.once("data", (d) => {
+        if (d.toString("latin1").startsWith("CONNECT ")) {
+          s.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          s.once("data", () => s.end('HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 8\r\n\r\n{"ok":1}'));
+        } else {
+          s.end('HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 8\r\n\r\n{"ok":1}');
+        }
+      });
+    });
+    const port = await new Promise((res) => srv.listen(0, "127.0.0.1", () => res(srv.address().port)));
+    try {
+      await configureProxy(parseProxyUrl(`http://127.0.0.1:${port}`));
+      const r = await outboundFetch("http://example.invalid/api", { signal: AbortSignal.timeout(4000) });
+      expect(r.status).toBe(201);
+      expect(await r.text()).toBe('{"ok":1}');
+    } finally { srv.close(); await configureProxy(null); }
   });
 });

@@ -29,19 +29,29 @@
         note.textContent = "";
       }
     }
-    // 环境变量优先的部署里，前台改不了实际出口，把按钮禁掉更诚实
+    // 环境变量优先的部署里，前台改不了实际出口，把输入框和按钮一并禁掉更诚实
     const lock = !!cfg.from_env;
+    url.disabled = lock;
     for (const id of ["#pxSave", "#pxClear"]) {
       const b = $(id);
       if (b) b.disabled = lock;
     }
   }
 
+  async function reqJson(url, opt) {
+    const r = await fetch(url, { credentials: "same-origin", ...opt });
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 401 && d?.needs_login) {
+      location.href = "/login";
+      throw new Error("登录已过期，正在跳转登录页");
+    }
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
+  }
+
   async function reload() {
     try {
-      const r = await fetch("/api/proxy", { credentials: "same-origin" });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const d = await r.json();
+      const d = await reqJson("/api/proxy");
       paint(d);
       loaded = true;
       // 浏览器端只用于判断「填 127.0.0.1 要换算成宿主地址」这类提示，不参与任何请求
@@ -54,14 +64,11 @@
   async function save(url) {
     msg("保存中…");
     try {
-      const r = await fetch("/api/proxy", {
+      const d = await reqJson("/api/proxy", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        credentials: "same-origin",
         body: JSON.stringify({ url }),
       });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
       paint(d);
       msg(url ? "已保存，新的出站请求立即走这个代理。" : "已清空，恢复直连。", "ok");
     } catch (e) {
@@ -73,15 +80,12 @@
     const url = ($("#pxUrl")?.value || "").trim();
     msg("测试中…（最多等 20 秒）");
     try {
-      const r = await fetch("/api/proxy/test", {
+      const d = await reqJson("/api/proxy/test", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        credentials: "same-origin",
         // 传当前输入框的值：允许先试再存，不用来回改
         body: JSON.stringify({ url }),
       });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
       const target = d.url || "直连";
       if (d.ok) msg(`${target} 走得通（HTTP ${d.status}，${d.ms}ms）`, "ok");
       else msg(`${target} 不通：${d.error || "未知原因"}`, "warn");

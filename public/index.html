@@ -64,7 +64,11 @@
 
     <div class="sideblock">
       <div class="sidehead">标签<span id="tagCount"></span>
-        <button id="newTagBtn" class="icon tagplus" type="button" aria-label="新建标签" title="新建标签">＋</button></div>
+        <span class="sidehead-acts">
+          <button id="manageTagsBtn" class="icon tagmanage" type="button" aria-label="管理标签" title="管理标签（改名/分组/着色/删除）">⚙</button>
+          <button id="newTagBtn" class="icon tagplus" type="button" aria-label="新建标签" title="新建标签">＋</button>
+        </span>
+      </div>
       <div id="tagList" class="taglist"></div>
       <button id="tagMore" class="morebtn" type="button" hidden>展开全部</button>
     </div>
@@ -94,13 +98,14 @@
 
   <main class="main">
     <header class="topbar">
-      <input id="q" type="search" placeholder="搜索仓库名 / 描述 / 中文简介 / topics…" autocomplete="off" />
-      <select id="sort">
+      <input id="q" type="search" aria-label="搜索仓库" placeholder="搜索仓库名 / 描述 / 中文简介 / topics…" autocomplete="off" />
+      <select id="sort" aria-label="排序方式">
         <option value="stars">按 Star 数</option>
         <option value="pushed">按最近更新</option>
         <option value="starred">按收藏时间</option>
         <option value="name">按名称</option>
       </select>
+      <button type="button" id="batchToggle" class="ghost" title="多选仓库批量操作">批量选择</button>
       <button type="button" id="resetFilters" class="ghost" title="清除筛选">重置筛选</button>
     </header>
 
@@ -215,7 +220,7 @@
           <h3 class="set-h3">网络代理</h3>
           <p class="set-desc">GitHub 同步、README 拉取、AI 请求全部走这里配置的出口。直连能通就留空；内网 127.0.0.1 对容器无效，容器里要用宿主地址。</p>
           <div class="frow"><span>代理地址</span>
-            <input id="pxUrl" class="tokenfield" type="text" spellcheck="false"
+            <input id="pxUrl" type="text" spellcheck="false"
                    placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7890，留空=直连">
           </div>
           <p class="minihint" id="pxHint"></p>
@@ -259,13 +264,41 @@
     </div>
   </main>
 
-  <div id="drawer" class="drawer" hidden>
+  <div id="drawer" class="drawer" role="dialog" aria-modal="true" aria-label="仓库详情" hidden>
     <div class="drawerbody">
       <button id="drawerClose" class="icon drawerx" type="button" aria-label="关闭详情" title="关闭">✕</button>
       <div id="drawerContent"></div>
     </div>
   </div>
-  <div id="toast" class="toast" hidden></div>
+
+  <!-- 批量操作底部浮层 -->
+  <div id="batchBar" class="batchbar" hidden>
+    <span class="batch-count" id="batchCount">已选 0 项</span>
+    <button type="button" class="ghost" id="batchAll">全选本页</button>
+    <button type="button" class="ghost" id="batchNone">取消全选</button>
+    <span class="batch-sep"></span>
+    <input id="batchTagInput" class="batch-input" list="batchTagOptions" placeholder="输入或选标签…" autocomplete="off" />
+    <datalist id="batchTagOptions"></datalist>
+    <button type="button" class="ghost" data-batch="tag">打标签</button>
+    <button type="button" class="ghost" data-batch="toread">待读</button>
+    <button type="button" class="ghost" data-batch="drop">放弃</button>
+    <button type="button" class="ghost" data-batch="hide">隐藏</button>
+    <button type="button" class="primary" id="batchExit">完成</button>
+  </div>
+
+  <!-- 标签管理弹窗 -->
+  <div id="tagModal" class="modal" role="dialog" aria-modal="true" aria-label="管理标签" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>管理标签</h3>
+        <button type="button" class="icon" id="tagModalX" aria-label="关闭">✕</button>
+      </div>
+      <div class="minihint modal-lead">支持改名（自动同步子标签）、设置父分组、配色标记与删除。</div>
+      <div id="tagModalList" class="tag-manage-list"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </div>
 <script src="/md.js"></script>
     <script src="/rules.js"></script>

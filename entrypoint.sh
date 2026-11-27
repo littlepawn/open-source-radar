@@ -24,16 +24,38 @@ fi
 
 mkdir -p "$DATA_DIR"
 
-# 只在属主不符时才递归 chown：库有几百 MB 时每次启动都 chown 会明显变慢
+# 检查目录及内部库文件属主，避免 /data 已匹配但 radar.db* 仍归 root
+NEED_CHOWN=0
 if [ "$(stat -c '%u:%g' "$DATA_DIR" 2>/dev/null || echo '')" != "$PUID:$PGID" ]; then
+  NEED_CHOWN=1
+else
+  for f in "$DATA_DIR"/radar.db*; do
+    [ -e "$f" ] || continue
+    if [ "$(stat -c '%u:%g' "$f" 2>/dev/null || echo '')" != "$PUID:$PGID" ]; then
+      NEED_CHOWN=1
+      break
+    fi
+  done
+fi
+if [ "$NEED_CHOWN" = "1" ]; then
   chown -R "$PUID:$PGID" "$DATA_DIR" 2>/dev/null || \
     echo "[warn] 无法修改 $DATA_DIR 属主（只读挂载或 NFS root_squash？），若启动失败请检查挂载权限"
 fi
 
-# 找一个能代表 PUID 的账号名：优先复用镜像内已有的，否则临时补一条 passwd
-RUNAS="$(awk -F: -v u="$PUID" '$3==u {print $1; exit}' /etc/passwd)"
+# HOME 指向数据目录：/root 在降权后不可写，bun 放缓存会失败
+export HOME="$DATA_DIR"
+
+if command -v setpriv >/dev/null 2>&1; then
+  exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups -- "$@"
+elif command -v su-exec >/dev/null 2>&1; then
+  exec su-exec "$PUID:$PGID" "$@"
+fi
+
+# 回退到 su：找一个能代表 PUID:PGID 的账号名
+RUNAS="$(awk -F: -v u="$PUID" -v g="$PGID" '$3==u && $4==g {print $1; exit}' /etc/passwd)"
 if [ -z "$RUNAS" ]; then
   RUNAS="radar"
+  grep -v '^radar:' /etc/passwd > /tmp/passwd.new && mv /tmp/passwd.new /etc/passwd
   echo "$RUNAS:x:$PUID:$PGID:radar:$DATA_DIR:/bin/sh" >> /etc/passwd
   awk -F: -v g="$PGID" '$3==g {f=1} END {exit !f}' /etc/group || \
     echo "radar:x:$PGID:" >> /etc/group
@@ -45,5 +67,4 @@ for a in "$@"; do
   CMD="$CMD '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
 done
 
-# HOME 指向数据目录：/root 在降权后不可写，bun 放缓存会失败
 exec su "$RUNAS" -s /bin/sh -c "HOME='$DATA_DIR'; export HOME; exec$CMD"

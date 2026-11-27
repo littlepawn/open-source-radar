@@ -1,4 +1,12 @@
 const $ = (s) => document.querySelector(s);
+try {
+  const th = localStorage.getItem("radar-theme");
+  if (th === "light" || th === "dark") {
+    document.documentElement.dataset.theme = th;
+    const mc = document.querySelector('meta[name="theme-color"]');
+    if (mc) mc.content = th === "light" ? "#f4f5f7" : "#131417";
+  }
+} catch {}
 const toastEl = $("#toast");
 function toast(msg, isErr) {
   toastEl.textContent = msg;
@@ -10,7 +18,9 @@ function toast(msg, isErr) {
 
 $("#toggleToken").onclick = () => {
   const i = $("#token");
-  i.type = i.type === "password" ? "text" : "password";
+  const show = i.type === "password";
+  i.type = show ? "text" : "password";
+  $("#toggleToken").setAttribute("aria-pressed", show ? "true" : "false");
 };
 
 $("#loginForm").onsubmit = async (e) => {

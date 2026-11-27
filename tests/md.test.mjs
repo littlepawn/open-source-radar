@@ -57,4 +57,11 @@ describe("markdown 危险面", () => {
     expect(out).toContain("hello");
     expect(out).toContain("<p>text</p>");
   });
+
+  test("链接与图片 URL 中的 & 不再被二次转义为 &amp;amp;", () => {
+    const out = markdown('![badge](https://img.shields.io/badge/x-y-blue?style=flat&logo=github) [doc](https://a.com/?x=1&y=2)', null);
+    expect(out).toContain('src="https://img.shields.io/badge/x-y-blue?style=flat&amp;logo=github"');
+    expect(out).toContain('href="https://a.com/?x=1&amp;y=2"');
+    expect(out).not.toContain("&amp;amp;");
+  });
 });
