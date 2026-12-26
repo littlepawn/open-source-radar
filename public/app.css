@@ -1,6 +1,7 @@
 /* 开源雷达 v3 · 现代开发者仪表盘样式（严格遵循 CSP style-src 'self'，零内联样式） */
 
 :root {
+  color-scheme: dark;
   --bg: #090B10;
   --bg-elev: #0E121B;
   --panel: #111520;
@@ -30,6 +31,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #F4F6FA;
   --bg-elev: #FFFFFF;
   --panel: #FFFFFF;
@@ -468,7 +470,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .topbar-controls { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
-select, input[type="number"], input[type="text"], input[type="password"], input[type="url"], textarea {
+select,
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="search"]),
+textarea {
   background: var(--panel);
   border: 1px solid var(--line);
   color: var(--ink);
@@ -476,9 +480,14 @@ select, input[type="number"], input[type="text"], input[type="password"], input[
   padding: 7px 10px;
   font-size: 13px;
   font-family: inherit;
+  min-width: 0;
 }
-select:hover, input:hover, textarea:hover { border-color: var(--line-strong); }
-select:focus, input:focus, textarea:focus { border-color: var(--accent); outline: none; }
+select:hover,
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="search"]):hover,
+textarea:hover { border-color: var(--line-strong); }
+select:focus,
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="search"]):focus,
+textarea:focus { border-color: var(--accent); outline: none; }
 
 /* 分段器 */
 .seg {
@@ -921,16 +930,19 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); outline
 .aiform { display: flex; flex-direction: column; gap: 10px; }
 .frow {
   display: grid;
-  grid-template-columns: 140px 1fr auto;
+  grid-template-columns: 132px minmax(0, 1fr);
   align-items: center;
   gap: 12px;
   font-size: 13px;
 }
+.frow.frow-act { grid-template-columns: 132px minmax(0, 1fr) auto; }
 .frow > span:first-child { color: var(--ink-2); font-weight: 500; }
+.frow > input:not([type="checkbox"]),
+.frow > select { width: 100%; }
 .frow.col { grid-template-columns: 1fr; align-items: stretch; }
 .colhead { display: flex; justify-content: space-between; align-items: center; }
 .frow input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); justify-self: start; }
-.frow textarea { width: 100%; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; resize: vertical; }
+.frow textarea { width: 100%; min-height: 160px; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; resize: vertical; }
 .quickrow { display: flex; flex-wrap: wrap; gap: 6px; }
 .btnrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .minihint { font-size: 12px; color: var(--muted); line-height: 1.5; margin: 0; }
@@ -944,7 +956,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); outline
 }
 
 /* 模型选择器 */
-.modelpick { position: relative; display: flex; align-items: center; }
+.modelpick { position: relative; display: flex; align-items: center; width: 100%; min-width: 0; }
 .modelpick input { flex: 1; padding-right: 30px; }
 .pickbtn {
   position: absolute;

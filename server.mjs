@@ -595,7 +595,7 @@ db.query("DELETE FROM sessions WHERE exp < ?").run(Date.now());
 let rates = {};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function gh(path, { retry = 3, accept, maxWaitMs = 15 * 60 * 1000 } = {}) {
+async function gh(path, { retry = 3, accept, raw = false, maxWaitMs = 15 * 60 * 1000 } = {}) {
   const url = path.startsWith("http") ? path : GH + path;
   for (let attempt = 0; attempt <= retry; attempt++) {
     const headers = {
@@ -627,7 +627,7 @@ async function gh(path, { retry = 3, accept, maxWaitMs = 15 * 60 * 1000 } = {}) 
       const searchBucket = rateFor(rates, "search");
       // 配额将尽时要在「下次请求」前等，而不是扔掉这次已经成功拿到的响应再重发：
       // 搜索结果是分页的，重发会得到不同 offset 的内容，丢页比等待更糟。
-      const wantRaw = opts.raw || accept === "application/vnd.github.raw";
+      const wantRaw = raw || accept === "application/vnd.github.raw";
       const data = wantRaw ? await res.text() : await res.json();
       if (remaining <= 2 && searchBucket?.reset && isSearch) {
         const wait = Math.max(0, searchBucket.reset - Date.now());
