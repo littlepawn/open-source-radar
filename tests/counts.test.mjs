@@ -128,4 +128,29 @@ describe("侧栏计数与列表同源", () => {
       WHERE r.dropped=1`).get().n;
     expect(dropped).toBe(1);
   });
+
+  test("多身份共存：自建且 Star 的仓库取消 Star 后仍保留在自建视图且不 detached", () => {
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE repos (id INTEGER PRIMARY KEY, full_name TEXT, source TEXT,
+        is_starred INTEGER DEFAULT 0, is_own INTEGER DEFAULT 0, is_fork INTEGER DEFAULT 0,
+        dropped INTEGER DEFAULT 0, detached INTEGER DEFAULT 0);
+      CREATE TABLE hidden (repo_id INTEGER PRIMARY KEY);
+    `);
+    const ins = db.prepare("INSERT INTO repos (id,full_name,source,is_starred,is_own,is_fork,dropped,detached) VALUES (?,?,?,?,?,?,?,?)");
+    ins.run(1, "me/my-tool", "own", 1, 1, 0, 0, 0);    // 既自建又 Star
+    ins.run(2, "me/my-fork", "fork", 0, 1, 1, 0, 0);   // Fork
+    ins.run(3, "other/lib", "starred", 1, 0, 0, 0, 0); // 纯 Star
+
+    // 取消 1 号的 Star：只清 is_starred，不动 is_own 和 detached
+    db.query("UPDATE repos SET is_starred=0 WHERE id=1").run();
+    const own = db.query("SELECT COUNT(*) n FROM repos WHERE is_own=1 AND is_fork=0 AND detached=0").get().n;
+    const fork = db.query("SELECT COUNT(*) n FROM repos WHERE is_own=1 AND is_fork=1 AND detached=0").get().n;
+    const starred = db.query("SELECT COUNT(*) n FROM repos WHERE is_starred=1 AND detached=0").get().n;
+    const all = db.query("SELECT COUNT(*) n FROM repos WHERE (is_starred=1 OR is_own=1) AND detached=0").get().n;
+    expect(own).toBe(1);
+    expect(fork).toBe(1);
+    expect(starred).toBe(1);
+    expect(all).toBe(3);
+  });
 });

@@ -3,196 +3,334 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>开源雷达 · 我的 GitHub 收藏看板</title>
+<title>开源雷达 · GitHub 仓库与热门看板</title>
 <link rel="stylesheet" href="/app.css" />
 <link rel="icon" href="/icon.svg" type="image/svg+xml" />
 <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
 <link rel="icon" href="/favicon-16.png" sizes="16x16" type="image/png" />
 <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 <link rel="manifest" href="/manifest.webmanifest" />
-<meta name="theme-color" content="#131417" />
+<meta name="theme-color" content="#090B10" />
 </head>
 <body>
-<!-- 全局同步进度条：同步进行时贴在视口顶端，done/total 未知时走 indeterminate 动画 -->
 <div id="gbar" hidden><i></i></div>
+<div id="sideBackdrop" class="side-backdrop" hidden></div>
+
 <div id="app">
-  <aside class="side">
+  <aside class="side" id="sidebar" aria-label="侧边导航">
     <div class="brand">
-      <img class="logo" src="/logo.svg" alt="开源雷达" width="22" height="22" />
-      <div>
+      <img class="logo" src="/logo.svg" alt="开源雷达" width="28" height="28" />
+      <div class="brand-text">
         <b>开源雷达</b>
         <small id="whoami">本地 · 未同步</small>
       </div>
-      <button id="themeBtn" class="icon" type="button" aria-label="切换明暗主题" title="切换主题">◐</button>
+      <button id="themeBtn" class="icon-btn" type="button" aria-label="切换明暗主题" title="切换主题">
+        <svg class="ico ico-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        <svg class="ico ico-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      </button>
     </div>
 
-    <!-- 中间段单独做成滚动容器：底部「同步 / 导出 / 设置」常驻可见，
-         不再随标签、语言列表变长被挤出视口（侧栏内容越攒越多，这是必然发生的） -->
     <div class="sidebody">
+      <div class="sideblock">
+        <div class="sidehead">我的仓库</div>
+        <nav class="nav" aria-label="我的仓库">
+          <button type="button" class="navitem active" data-scope="all">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+            <span class="navlabel">全部仓库</span>
+            <em id="nAll">0</em>
+          </button>
+          <button type="button" class="navitem" data-scope="starred">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
+            <span class="navlabel">我 Star 的</span>
+            <em id="nStar">0</em>
+          </button>
+          <button type="button" class="navitem" data-scope="fork">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v1a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V9M12 12v3"/></svg>
+            <span class="navlabel">我的 Fork</span>
+            <em id="nFork">0</em>
+          </button>
+          <button type="button" class="navitem" data-scope="own">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 8h6M9 12h4"/></svg>
+            <span class="navlabel">自建仓库</span>
+            <em id="nOwn">0</em>
+          </button>
+        </nav>
+      </div>
 
-    <div class="sideblock navblock first">
-      <div class="sidehead">库</div>
-      <nav class="nav" aria-label="库">
-        <button type="button" class="navitem active" data-scope="all"><i>▦</i>全部 <em id="nAll">0</em></button>
-        <button type="button" class="navitem" data-scope="starred"><i>★</i>我 Star 的 <em id="nStar">0</em></button>
-        <button type="button" class="navitem" data-scope="fork"><i>⑂</i>我的 Fork <em id="nFork">0</em></button>
-        <button type="button" class="navitem" data-scope="hidden"><i>◌</i>已隐藏 <em id="nHide">0</em></button>
-        <button type="button" class="navitem" data-scope="discover"><i>✦</i>发现过的 <em id="nDisc">0</em></button>
-        <button type="button" class="navitem" data-scope="detached"><i>⊘</i>已取消 <em id="nDetached">0</em></button>
-      </nav>
-    </div>
+      <div class="sideblock">
+        <div class="sidehead">探索与动态</div>
+        <nav class="nav" aria-label="探索与动态">
+          <button type="button" class="navitem" data-view="trending">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>
+            <span class="navlabel">热门趋势</span>
+            <span class="navpill">周 / 月</span>
+          </button>
+          <button type="button" class="navitem" data-view="releases">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+            <span class="navlabel">版本动态</span>
+          </button>
+        </nav>
+      </div>
 
-    <div class="sideblock navblock">
-      <div class="sidehead">工具</div>
-      <nav class="nav" aria-label="工具页">
-        <button type="button" class="navitem" data-view="discover"><i>✦</i>发现热门</button>
-        <button type="button" class="navitem" data-view="releases"><i>⬆</i>新版本</button>
-        <button type="button" class="navitem" data-view="cleanup"><i>♻</i>清理建议</button>
-      </nav>
-    </div>
+      <div class="sideblock">
+        <div class="sidehead">整理与清单</div>
+        <nav class="nav" aria-label="整理与清单">
+          <button type="button" class="navitem" id="fToread" data-filter="toread">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+            <span class="navlabel">待读清单</span>
+            <em id="nToread">0</em>
+          </button>
+          <button type="button" class="navitem" data-view="cleanup">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+            <span class="navlabel">整理中心</span>
+            <em id="nCleanup">0</em>
+          </button>
+        </nav>
+      </div>
 
-    <div class="sideblock">
-      <div class="sidehead">待办 <span class="sidehead-note">筛当前列表</span></div>
-      <div class="taglist">
-        <!-- 这三个是「列表过滤器」（data-filter），不是独立面板（data-view）：
-             它们复用主列表 #viewRepos，只是把服务端的 view 参数换掉。 -->
-        <button type="button" class="navitem slim" id="fToread" data-filter="toread"><i>◷</i>待读队列 <em id="nToread">0</em></button>
-        <button type="button" class="navitem slim" id="fStale" data-filter="stale"><i>◌</i>停滞超半年 <em id="nStale">0</em></button>
-        <button type="button" class="navitem slim" id="fDropped" data-filter="dropped"><i>✕</i>已放弃 <em id="nDropped">0</em></button>
+      <div class="sideblock">
+        <div class="sidehead">
+          <span>标签 <span class="sidehead-count" id="tagCount"></span></span>
+          <span class="sidehead-acts">
+            <button id="manageTagsBtn" class="icon-btn mini" type="button" aria-label="管理标签" title="管理标签">
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            </button>
+            <button id="newTagBtn" class="icon-btn mini" type="button" aria-label="新建标签" title="新建标签">
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </span>
+        </div>
+        <div id="tagList" class="taglist"></div>
+        <button id="tagMore" class="morebtn" type="button" hidden>展开全部</button>
+      </div>
+
+      <div class="sideblock">
+        <div class="sidehead">语言</div>
+        <div id="langList" class="taglist"></div>
+        <button id="langMore" class="morebtn" type="button" hidden>展开全部</button>
       </div>
     </div>
-
-    <div class="sideblock">
-      <div class="sidehead">标签<span id="tagCount"></span>
-        <span class="sidehead-acts">
-          <button id="manageTagsBtn" class="icon tagmanage" type="button" aria-label="管理标签" title="管理标签（改名/分组/着色/删除）">⚙</button>
-          <button id="newTagBtn" class="icon tagplus" type="button" aria-label="新建标签" title="新建标签">＋</button>
-        </span>
-      </div>
-      <div id="tagList" class="taglist"></div>
-      <button id="tagMore" class="morebtn" type="button" hidden>展开全部</button>
-    </div>
-
-    <div class="sideblock">
-      <div class="sidehead">语言</div>
-      <div id="langList" class="taglist"></div>
-      <button id="langMore" class="morebtn" type="button" hidden>展开全部</button>
-    </div>
-
-    </div><!-- /sidebody -->
 
     <div class="sidefoot">
-      <button type="button" id="syncBtn" class="primary" aria-live="polite"><span class="spin" aria-hidden="true"></span><span id="syncLabel">同步 GitHub</span><i class="fbar" aria-hidden="true"></i></button>
-      <div class="footrow">
-        <button type="button" id="expBtn" class="ghost" title="导出 JSON 备份（标签+自定义简介）">导出备份</button>
-        <button type="button" id="setBtn" class="ghost" data-view="settings" title="设置：AI 接入等">⚙ 设置</button>
-      </div>
-      <div class="minihint" id="syncHint">未同步</div>
-      <div class="userbox" id="userbox" hidden>
-        <img id="userAvatar" alt="" />
-        <span id="userLogin"></span>
-        <button type="button" class="out" id="logoutBtn">退出</button>
+      <button type="button" id="syncBtn" class="btn-primary btn-sync" aria-live="polite">
+        <svg class="ico sync-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        <span id="syncLabel">同步 GitHub</span>
+        <i class="fbar" aria-hidden="true"></i>
+      </button>
+      <div class="minihint sync-meta" id="syncHint">尚未同步</div>
+      <div class="foot-actions">
+        <button type="button" id="backupBtn" class="icon-pill" title="备份 / 导入 / 导出 Markdown">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>备份</span>
+        </button>
+        <button type="button" id="setBtn" class="icon-pill" data-view="settings" title="AI、代理与自动同步设置">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>设置</span>
+        </button>
+        <button type="button" id="logoutBtn" class="icon-pill danger-hover" title="退出登录">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span>退出</span>
+        </button>
       </div>
     </div>
   </aside>
 
   <main class="main">
     <header class="topbar">
-      <input id="q" type="search" aria-label="搜索仓库" placeholder="搜索仓库名 / 描述 / 中文简介 / topics…" autocomplete="off" />
-      <select id="sort" aria-label="排序方式">
-        <option value="stars">按 Star 数</option>
-        <option value="pushed">按最近更新</option>
-        <option value="starred">按收藏时间</option>
-        <option value="name">按名称</option>
-      </select>
-      <button type="button" id="batchToggle" class="ghost" title="多选仓库批量操作">批量选择</button>
-      <button type="button" id="resetFilters" class="ghost" title="清除筛选">重置筛选</button>
+      <button type="button" id="menuBtn" class="icon-btn mobile-only" aria-label="打开菜单">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <div class="search-wrap">
+        <svg class="ico search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="q" type="search" aria-label="搜索仓库" placeholder="搜索仓库名、描述、标签或备注…（按 / 聚焦）" autocomplete="off" />
+      </div>
+      <div class="topbar-controls">
+        <select id="sort" aria-label="排序方式">
+          <option value="stars">Star 最多</option>
+          <option value="pushed">最近推送</option>
+          <option value="starred">最近收藏</option>
+          <option value="forked">Fork 最多</option>
+          <option value="name">名称排序</option>
+        </select>
+        <div class="seg" role="group" aria-label="布局视图">
+          <button type="button" id="layoutGrid" class="seg-btn active" title="卡片视图" aria-label="卡片视图">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          </button>
+          <button type="button" id="layoutList" class="seg-btn" title="列表视图" aria-label="列表视图">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
+          </button>
+        </div>
+        <button type="button" id="batchToggle" class="btn-ghost" title="多选批量管理">批量</button>
+        <button type="button" id="resetFilters" class="btn-ghost" title="重置全部筛选">重置</button>
+      </div>
     </header>
 
-    <div id="viewRepos">
-      <!-- 停滞视图复用主列表，只多这一条工具行。data-filter="stale" 时显示。 -->
-      <div class="discoverbar" id="staleBar" hidden>
-        <span class="minihint">半年没推送、也没归档标记的库。看是否还值得留在收藏里。</span>
-        <button type="button" id="staleForkGo" class="ghost" title="逐个数一下 fork 落后上游多少提交">检查 Fork 落后</button>
-        <span class="minihint" id="staleHint"></span>
+    <!-- 仓库列表主视图（全部 / Star / Fork / 自建 / 待读） -->
+    <section id="viewRepos" class="view-panel">
+      <div id="forkBar" class="contextbar" hidden>
+        <div class="context-lead">
+          <span class="context-badge fork">Fork 管理</span>
+          <span id="forkSummary" class="minihint">查看所有 Fork 与上游提交差距，支持一键同步上游。</span>
+        </div>
+        <button type="button" id="forkCheckBtn" class="btn-ghost">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          <span>检查上游差距</span>
+        </button>
       </div>
+
+      <div id="ownBar" class="contextbar" hidden>
+        <div class="context-lead">
+          <span class="context-badge own">自建仓库</span>
+          <div class="seg" role="group" aria-label="仓库可见性筛选">
+            <button type="button" class="seg-btn active" data-vis="">全部</button>
+            <button type="button" class="seg-btn" data-vis="public">公开</button>
+            <button type="button" class="seg-btn" data-vis="private">私有</button>
+            <button type="button" class="seg-btn" data-vis="archived">已归档</button>
+          </div>
+        </div>
+        <span class="minihint">点进详情可编辑 GitHub 描述、主页与 Topics</span>
+      </div>
+
       <div class="crumb" id="crumb"></div>
       <div id="cards" class="cards"></div>
       <div id="empty" class="empty" hidden></div>
-    </div>
+    </section>
 
-    <div id="viewDiscover" hidden>
-      <div class="discoverbar">
-        <select id="dSort">
-          <option value="stars">总 Star 榜</option>
-          <option value="updated">最近活跃</option>
-        </select>
-        <label class="dnum" title="只要 Star 数超过这个值的仓库">
-          <span>Star &gt;</span>
-          <input id="dStars" type="number" min="0" step="100" inputmode="numeric" />
-        </label>
-        <label class="dnum" title="只要在这个天数内新建的仓库">
-          <span>近</span>
-          <input id="dDays" type="number" min="1" max="3650" step="1" inputmode="numeric" />
-          <span>天新建</span>
-        </label>
-        <input id="dQ" placeholder="自定义搜索语法，如 topic:homelab stars:&gt;1000（留空用上面的条件）" />
-        <button type="button" id="dGo" class="primary">搜索</button>
-        <button type="button" id="dReset" class="ghost" title="恢复默认阈值">恢复默认</button>
-      </div>
-      <div id="dResult" class="cards"></div>
-    </div>
-
-    <div id="viewReleases" hidden>
-      <div class="discoverbar">
-        <button type="button" id="relGo" class="primary">检查前 25 个项目的更新</button>
-        <span class="minihint" id="relHint"></span>
-      </div>
-      <div id="relList" class="cards"></div>
-    </div>
-
-    <div id="viewCleanup" hidden>
-      <div class="cleanupbar">
-        <div class="cleanup-lead">
-          <strong>清理建议</strong>
-          <span>同时命中两条以上信号的仓库会列在这里：上游长期没推送、收藏后从未打开、已归档、已标记放弃。</span>
+    <!-- 热门趋势视图（今日 / 本周 / 本月 + 高级搜索） -->
+    <section id="viewTrending" class="view-panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h1 class="panel-title">热门趋势</h1>
+          <p class="panel-sub">直连追踪 GitHub 今日、本周与本月热门项目，支持一键 Star 收进本地看板。</p>
         </div>
-        <button type="button" id="cleanupGo" class="ghost">重新扫描</button>
+        <div class="seg" role="tablist" aria-label="热门模式">
+          <button type="button" class="seg-btn active" id="tabTrendBoard" data-tmode="board" role="tab" aria-selected="true">热门榜单</button>
+          <button type="button" class="seg-btn" id="tabTrendSearch" data-tmode="search" role="tab" aria-selected="false">高级搜索</button>
+        </div>
       </div>
-      <div class="cleanup-hint" id="cleanupHint"></div>
-      <div class="minihint cleanup-note">
-        建议只是建议：这里不会替你取消 star，也不会自动隐藏任何仓库。真要处置，点进详情手动操作。
+
+      <div id="trendBoardPane">
+        <div class="toolbar-row">
+          <div class="seg seg-lg" role="group" aria-label="时间周期">
+            <button type="button" class="seg-btn" data-since="daily">今日</button>
+            <button type="button" class="seg-btn active" data-since="weekly">本周</button>
+            <button type="button" class="seg-btn" data-since="monthly">本月</button>
+          </div>
+          <select id="tLang" aria-label="按语言筛选热门">
+            <option value="">全部语言</option>
+            <option value="typescript">TypeScript</option>
+            <option value="javascript">JavaScript</option>
+            <option value="python">Python</option>
+            <option value="go">Go</option>
+            <option value="rust">Rust</option>
+            <option value="java">Java</option>
+            <option value="c++">C++</option>
+            <option value="c">C</option>
+            <option value="swift">Swift</option>
+            <option value="shell">Shell</option>
+            <option value="kotlin">Kotlin</option>
+            <option value="php">PHP</option>
+            <option value="vue">Vue</option>
+            <option value="html">HTML</option>
+            <option value="css">CSS</option>
+          </select>
+          <button type="button" id="tRefresh" class="btn-ghost">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span>刷新榜单</span>
+          </button>
+          <span class="minihint" id="tMeta"></span>
+        </div>
+        <div id="tResult" class="cards trend-grid"></div>
+      </div>
+
+      <div id="trendSearchPane" hidden>
+        <div class="toolbar-row discover-row">
+          <select id="dSort" aria-label="排序">
+            <option value="stars">总 Star 榜</option>
+            <option value="updated">最近活跃</option>
+          </select>
+          <label class="dnum" title="Star 数下限">
+            <span>Star &gt;</span>
+            <input id="dStars" type="number" min="0" step="100" inputmode="numeric" />
+          </label>
+          <label class="dnum" title="新建天数范围">
+            <span>近</span>
+            <input id="dDays" type="number" min="1" max="3650" step="1" inputmode="numeric" />
+            <span>天</span>
+          </label>
+          <input id="dQ" class="flex-input" placeholder="自定义语法，如 topic:ai stars:&gt;1000（留空按条件搜）" />
+          <button type="button" id="dGo" class="btn-primary">搜索</button>
+          <button type="button" id="dReset" class="btn-ghost">默认</button>
+        </div>
+        <div id="dResult" class="cards"></div>
+      </div>
+    </section>
+
+    <!-- 版本动态视图 -->
+    <section id="viewReleases" class="view-panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h1 class="panel-title">版本动态</h1>
+          <p class="panel-sub">追踪近期活跃的收藏与自建仓库最新 Release 及变更摘要。</p>
+        </div>
+        <div class="toolbar-actions">
+          <span class="minihint" id="relHint"></span>
+          <button type="button" id="relGo" class="btn-primary">检查前 25 个更新</button>
+        </div>
+      </div>
+      <div id="relList" class="cards release-grid"></div>
+    </section>
+
+    <!-- 整理中心（清理建议 / 停滞 / 已隐藏 / 已取消） -->
+    <section id="viewCleanup" class="view-panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h1 class="panel-title">整理中心</h1>
+          <p class="panel-sub">集中处理久未维护、未曾打开、已隐藏或已取消的仓库。所有操作均由你手动确认。</p>
+        </div>
+        <div class="seg" role="tablist" aria-label="整理分类">
+          <button type="button" class="seg-btn active" data-ctab="cleanup" role="tab" aria-selected="true">清理建议</button>
+          <button type="button" class="seg-btn" data-ctab="stale" role="tab" aria-selected="false">停滞超半年</button>
+          <button type="button" class="seg-btn" data-ctab="hidden" role="tab" aria-selected="false">已隐藏</button>
+          <button type="button" class="seg-btn" data-ctab="detached" role="tab" aria-selected="false">已取消</button>
+        </div>
+      </div>
+      <div class="toolbar-row">
+        <span class="minihint" id="cleanupHint"></span>
+        <button type="button" id="cleanupGo" class="btn-ghost">重新扫描</button>
       </div>
       <div id="cleanupList" class="cards"></div>
-    </div>
+    </section>
 
-    <div id="viewSettings" hidden>
+    <!-- 设置视图（保留 ai.js / proxy.js 全部必需 ID） -->
+    <section id="viewSettings" class="view-panel" hidden>
       <div class="aipanel">
-        <h2 class="set-h">设置</h2>
-        <!-- 跳转条由 app.js 按 .set-sec 的数量动态生成：只有一节时不显示 -->
+        <div class="panel-head">
+          <div>
+            <h1 class="panel-title">设置</h1>
+            <p class="panel-sub">配置 AI 摘要与问答模型、出站代理与后台自动同步策略。</p>
+          </div>
+        </div>
         <nav class="set-nav" id="setNav" hidden></nav>
 
         <section class="set-sec" id="set-ai" data-nav="AI 接入">
           <h3 class="set-h3">AI 接入</h3>
-          <div class="minihint">任何兼容 OpenAI Chat Completions 的服务都能用：官方 OpenAI、DeepSeek、Moonshot、智谱、通义、本机 Ollama 等。Key 加密后存本地库，不出本机。也可以先点上方的「AI 接入」快速跳到这节。</div>
+          <div class="minihint">兼容所有 OpenAI Chat Completions 接口（DeepSeek、OpenAI、Moonshot、智谱、通义、本机 Ollama 等）。Key 加密存于本地 SQLite。</div>
           <div class="aiform" id="setAI">
-            <label class="frow"><span>启用</span><input id="aiEnabled" type="checkbox" /></label>
+            <label class="frow"><span>启用 AI 能力</span><input id="aiEnabled" type="checkbox" /></label>
             <label class="frow"><span>服务预设</span>
               <select id="aiPreset"><option value="">自定义</option></select>
             </label>
             <label class="frow"><span>Base URL</span><input id="aiBase" placeholder="https://api.deepseek.com/v1" /></label>
             <div id="aiProviderNote" class="minihint warnnote" hidden></div>
             <div class="frow"><span>模型</span>
-              <!-- 不用 <datalist>：Chrome 的 datalist 只有在输入时才会弹候选，
-                   点右侧箭头基本无反应（Chromium 老 bug），而且系统提示气泡会盖住下面一行。
-                   改成自绘面板后点一下就能列出全部模型，也能手输过滤。 -->
               <div class="modelpick">
                 <input id="aiModel" placeholder="deepseek-chat" autocomplete="off"
                        role="combobox" aria-expanded="false" aria-controls="aiModelPop" aria-autocomplete="list" />
                 <button id="aiModelToggle" class="pickbtn" type="button" aria-label="展开模型列表" title="展开全部模型">▾</button>
                 <div id="aiModelPop" class="modelpop" role="listbox" hidden></div>
               </div>
-              <button id="aiFetchModels" class="ghost mini" type="button" title="用当前 Base URL 与 Key 向上游要模型列表">拉取</button>
+              <button id="aiFetchModels" class="btn-ghost mini" type="button">拉取</button>
             </div>
             <label class="frow"><span>API Key</span><input id="aiKey" type="password" placeholder="留空表示不修改已保存的 Key" /></label>
             <label class="frow"><span>温度</span><input id="aiTemp" type="number" step="0.1" min="0" max="2" placeholder="0.2" /></label>
@@ -202,23 +340,19 @@
                 <span>额外系统提示（可选）</span>
                 <button id="aiPromptReset" class="linkbtn" type="button">恢复默认分析提示词</button>
               </div>
-              <textarea id="aiExtra" rows="9" placeholder="留空则不带额外要求"></textarea>
+              <textarea id="aiExtra" rows="8" placeholder="留空则不带额外要求"></textarea>
             </div>
           </div>
           <div class="btnrow">
-            <button type="button" id="aiSave" class="primary">保存 AI 配置</button>
-            <button type="button" id="aiTest" class="ghost">测试连通</button>
+            <button type="button" id="aiSave" class="btn-primary">保存 AI 配置</button>
+            <button type="button" id="aiTest" class="btn-ghost">测试连通</button>
             <span class="minihint" id="aiHint"></span>
           </div>
-          <div class="minihint">
-            用法：打开任意仓库 → 详情页底部「问 AI」。已自动带上 README、目录结构和关键文件内容，所以可以直接问：
-            「这库和 X 比有什么取舍」「生产环境敢用吗，坑在哪」「想只用一个功能，怎么最小改造」
-            「这库还活跃吗，维护者是谁」「它依赖了哪些外部服务」。
-          </div>
         </section>
+
         <section class="set-sec" id="set-proxy" data-nav="网络代理">
           <h3 class="set-h3">网络代理</h3>
-          <p class="set-desc">GitHub 同步、README 拉取、AI 请求全部走这里配置的出口。直连能通就留空；内网 127.0.0.1 对容器无效，容器里要用宿主地址。</p>
+          <p class="set-desc">GitHub 同步、热门趋势抓取、README 与 AI 请求统一走这里配置的出口。直连可用时留空即可。</p>
           <div class="frow"><span>代理地址</span>
             <input id="pxUrl" type="text" spellcheck="false"
                    placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7890，留空=直连">
@@ -226,24 +360,20 @@
           <p class="minihint" id="pxHint"></p>
           <p class="minihint" id="pxNote"></p>
           <div class="btnrow">
-            <button class="primary" type="button" id="pxSave">保存并应用</button>
-            <button class="ghost" type="button" id="pxTest">测试连接</button>
-            <button class="ghost" type="button" id="pxClear">清空（直连）</button>
+            <button class="btn-primary" type="button" id="pxSave">保存并应用</button>
+            <button class="btn-ghost" type="button" id="pxTest">测试连接</button>
+            <button class="btn-ghost" type="button" id="pxClear">清空（直连）</button>
           </div>
           <p class="minihint" id="pxMsg"></p>
         </section>
-      
-
-        <!-- 后续设置项往这里加：每项一个 <section class="set-sec">，
-             侧栏顶部会根据这些 section 的 data-nav 自动生成跳转条。 -->
 
         <section class="set-sec" id="set-sync" data-nav="自动同步">
           <h3 class="set-h3">自动同步</h3>
-          <div class="minihint">本地服务常驻时，按固定间隔自动拉一次 star / fork。默认两小时，改成你想要的分钟数即可。间隔过短会打光 GitHub 的 API 配额（未认证 60 次/小时，一次全量同步要翻几十页），所以下限 15 分钟。</div>
+          <div class="minihint">服务常驻时按间隔自动拉取 Star、Fork 与自建仓库。为避免打爆配额，下限为 15 分钟。</div>
           <div class="aiform">
             <label class="frow"><span>启用自动同步</span><input id="asEnabled" type="checkbox" /></label>
             <label class="frow"><span>间隔（分钟）</span><input id="asInterval" type="number" min="15" max="1440" step="1" placeholder="120" /></label>
-            <div class="frow"><span>快捷</span>
+            <div class="frow"><span>快捷选择</span>
               <div class="quickrow" id="asQuick">
                 <button class="chip" data-min="60" type="button">1 小时</button>
                 <button class="chip" data-min="120" type="button">2 小时</button>
@@ -254,19 +384,22 @@
             </div>
           </div>
           <div class="btnrow">
-            <button type="button" id="asSave" class="primary">保存</button>
+            <button type="button" id="asSave" class="btn-primary">保存</button>
             <span class="minihint" id="asHint"></span>
           </div>
           <div class="minihint" id="asNext"></div>
           <div class="minihint warnnote" id="asError" hidden></div>
         </section>
       </div>
-    </div>
+    </section>
   </main>
 
+  <!-- 仓库详情抽屉 -->
   <div id="drawer" class="drawer" role="dialog" aria-modal="true" aria-label="仓库详情" hidden>
     <div class="drawerbody">
-      <button id="drawerClose" class="icon drawerx" type="button" aria-label="关闭详情" title="关闭">✕</button>
+      <button id="drawerClose" class="icon-btn drawerx" type="button" aria-label="关闭详情" title="关闭（Esc）">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
       <div id="drawerContent"></div>
     </div>
   </div>
@@ -274,36 +407,36 @@
   <!-- 批量操作底部浮层 -->
   <div id="batchBar" class="batchbar" hidden>
     <span class="batch-count" id="batchCount">已选 0 项</span>
-    <button type="button" class="ghost" id="batchAll">全选本页</button>
-    <button type="button" class="ghost" id="batchNone">取消全选</button>
+    <button type="button" class="btn-ghost" id="batchAll">全选本页</button>
+    <button type="button" class="btn-ghost" id="batchNone">清空</button>
     <span class="batch-sep"></span>
-    <input id="batchTagInput" class="batch-input" list="batchTagOptions" placeholder="输入或选标签…" autocomplete="off" />
-    <datalist id="batchTagOptions"></datalist>
-    <button type="button" class="ghost" data-batch="tag">打标签</button>
-    <button type="button" class="ghost" data-batch="toread">待读</button>
-    <button type="button" class="ghost" data-batch="drop">放弃</button>
-    <button type="button" class="ghost" data-batch="hide">隐藏</button>
-    <button type="button" class="primary" id="batchExit">完成</button>
+    <button type="button" class="btn-ghost" data-bact="toread">待读</button>
+    <button type="button" class="btn-ghost" data-bact="untoread">取消待读</button>
+    <button type="button" class="btn-ghost" data-bact="tag">打标签</button>
+    <button type="button" class="btn-ghost" data-bact="hide">隐藏</button>
+    <button type="button" class="btn-ghost" data-bact="drop">放弃</button>
+    <button type="button" class="btn-ghost" id="batchExit">完成</button>
   </div>
 
-  <!-- 标签管理弹窗 -->
-  <div id="tagModal" class="modal" role="dialog" aria-modal="true" aria-label="管理标签" hidden>
+  <!-- 通用弹窗：新建/管理标签、备份导入导出 -->
+  <div id="modalMask" class="modal-mask" role="dialog" aria-modal="true" hidden>
     <div class="modal-card">
       <div class="modal-head">
-        <h3>管理标签</h3>
-        <button type="button" class="icon" id="tagModalX" aria-label="关闭">✕</button>
+        <h3 id="modalTitle">弹窗</h3>
+        <button id="modalClose" class="icon-btn" type="button" aria-label="关闭">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
-      <div class="minihint modal-lead">支持改名（自动同步子标签）、设置父分组、配色标记与删除。</div>
-      <div id="tagModalList" class="tag-manage-list"></div>
+      <div id="modalBody" class="modal-body"></div>
     </div>
   </div>
 
-  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="toast" class="toast" hidden></div>
 </div>
 <script src="/md.js"></script>
-    <script src="/rules.js"></script>
-<script src="/ai.js"></script>
-    <script src="/proxy.js"></script>
+<script src="/rules.js"></script>
 <script src="/app.js"></script>
+<script src="/ai.js"></script>
+<script src="/proxy.js"></script>
 </body>
 </html>

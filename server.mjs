@@ -41,6 +41,10 @@ function clampNum(v, fallback, lo, hi) {
 import { stagnation, cleanupCandidates, forkLag, forkLagText, similarTo } from "./lib/insight.mjs";
 import { DISCOVER_DEFAULTS, DISCOVER_NOTE, buildDiscoverQuery } from "./lib/discover.mjs";
 import {
+  TRENDING_LANGUAGES, SINCE_META, normalizeSince, normalizeTrendingLang,
+  trendingLangPath, parseTrendingHtml, buildTrendingFallbackQuery,
+} from "./lib/trending.mjs";
+import {
   clampInterval, msUntilNext, humanInterval,
   DEFAULT_INTERVAL_MIN, MIN_INTERVAL_MIN, MAX_INTERVAL_MIN,
   autoSyncRuntime as libAutoSyncRuntime,
@@ -140,7 +144,20 @@ addColumn("repos", "detached", "detached INTEGER DEFAULT 0"); // 上游已无此
 addColumn("repos", "detached_at", "detached_at TEXT");     // 首次发现它消失的时间
 db.exec(`CREATE INDEX IF NOT EXISTS idx_repos_dropped ON repos(dropped);`);
 addColumn("repos", "ai_summary", "ai_summary TEXT");
+addColumn("repos", "is_starred", "is_starred INTEGER DEFAULT 0");
+addColumn("repos", "is_own", "is_own INTEGER DEFAULT 0");
+addColumn("repos", "is_private", "is_private INTEGER DEFAULT 0");
+addColumn("repos", "default_branch", "default_branch TEXT");
+db.exec(`CREATE INDEX IF NOT EXISTS idx_repos_flags ON repos(is_starred, is_own, is_fork, detached);`);
 db.exec(`
+CREATE TABLE IF NOT EXISTS trending_cache (
+  cache_key TEXT PRIMARY KEY,
+  since TEXT NOT NULL,
+  language TEXT NOT NULL,
+  source TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  fetched_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS tags (
   id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -168,6 +185,7 @@ CREATE TABLE IF NOT EXISTS releases (
   published_at TEXT,
   url         TEXT,
   checked_at  TEXT,
+  body        TEXT,
   PRIMARY KEY (repo_id)
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -177,6 +195,17 @@ CREATE TABLE IF NOT EXISTS events (
   msg   TEXT
 );
 `);
+addColumn("releases", "body", "body TEXT");
+// 一次性幂等回填：老库 source='starred' / 'fork' / 'own' → 多身份位
+if (!db.query("SELECT v FROM meta WHERE k='migrated_v3_flags'").get()?.v) {
+  db.transaction(() => {
+    db.exec(`UPDATE repos SET is_starred=1 WHERE source='starred' AND COALESCE(detached,0)=0 AND COALESCE(is_starred,0)=0;`);
+    db.exec(`UPDATE repos SET is_own=1, is_fork=1 WHERE source='fork' AND COALESCE(detached,0)=0;`);
+    db.exec(`UPDATE repos SET is_own=1 WHERE source='own' AND COALESCE(detached,0)=0;`);
+    db.exec(`UPDATE repos SET default_branch=branch WHERE (default_branch IS NULL OR default_branch='') AND branch IS NOT NULL AND branch!='';`);
+    db.query("INSERT OR REPLACE INTO meta (k, v) VALUES ('migrated_v3_flags', ?)").run(new Date().toISOString());
+  })();
+}
 // 标签两级分组：parent 为空表示顶层。必须在建表之后调用，否则 PRAGMA 查不到表，
 // addColumn 会以为列不存在而去 ALTER 一张不存在的表（或被 IF NOT EXISTS 静默吞掉）。
 addColumn("tags", "parent", "parent TEXT");
@@ -706,30 +735,37 @@ async function paged(path, onPage, { maxPages = 50, perPage = 100, accept } = {}
 // （部分接口裁剪过字段），空值不能把上次记下的分支冲掉，否则 fork 对比会退回猜 "main"。
 const upsertRepo = db.prepare(`
 INSERT INTO repos (id, full_name, owner, name, html_url, description, homepage, language, topics,
-  stars, forks, issues, watchers, size_kb, license, archived, is_fork, created_at, pushed_at,
-  starred_at, source, branch, fetched_at, last_seen_at)
+  stars, forks, issues, watchers, size_kb, license, archived, is_fork, is_private, created_at, pushed_at,
+  starred_at, source, branch, default_branch, fetched_at, last_seen_at)
 VALUES ($id,$full_name,$owner,$name,$html_url,$description,$homepage,$language,$topics,
-  $stars,$forks,$issues,$watchers,$size_kb,$license,$archived,$is_fork,$created_at,$pushed_at,
-  $starred_at,$source,$branch,$fetched_at,$last_seen_at)
+  $stars,$forks,$issues,$watchers,$size_kb,$license,$archived,$is_fork,$is_private,$created_at,$pushed_at,
+  $starred_at,$source,$branch,$branch,$fetched_at,$last_seen_at)
 ON CONFLICT(id) DO UPDATE SET
   full_name=excluded.full_name, owner=excluded.owner, name=excluded.name,
   html_url=excluded.html_url, description=excluded.description, homepage=excluded.homepage,
   language=excluded.language, topics=excluded.topics, stars=excluded.stars, forks=excluded.forks,
   issues=excluded.issues, watchers=excluded.watchers, size_kb=excluded.size_kb,
   license=excluded.license, archived=excluded.archived, is_fork=excluded.is_fork,
+  is_private=excluded.is_private,
   created_at=excluded.created_at, pushed_at=excluded.pushed_at,
   starred_at=COALESCE(excluded.starred_at, repos.starred_at),
-  source=excluded.source, fetched_at=excluded.fetched_at, last_seen_at=excluded.last_seen_at,
+  -- 若仓库已有 own/fork 身份且本次只是同步 starred，保留原 source；仅在原本是 discover 时升级
+  source=CASE
+    WHEN excluded.source IN ('own','fork') THEN excluded.source
+    WHEN excluded.source='starred' AND repos.source IN ('own','fork') THEN repos.source
+    ELSE excluded.source
+  END,
+  fetched_at=excluded.fetched_at, last_seen_at=excluded.last_seen_at,
   branch=COALESCE(NULLIF(excluded.branch,''), repos.branch),
-  -- 上游又列到它了，说明没取消：撤销 detached。不加这行的话，重新 star 的仓库
-  -- 会一直躺在「已取消」里不出来。
-  detached=0, detached_at=NULL
+  default_branch=COALESCE(NULLIF(excluded.default_branch,''), repos.default_branch),
+  detached=CASE WHEN excluded.source IN ('starred','own','fork') THEN 0 ELSE repos.detached END,
+  detached_at=CASE WHEN excluded.source IN ('starred','own','fork') THEN NULL ELSE repos.detached_at END
 `);
 
-const tagByName = (name) => {
+const tagByName = (name, kind = "auto") => {
   let t = db.query("SELECT * FROM tags WHERE name=?").get(name);
   if (!t) {
-    db.query("INSERT INTO tags (name, kind) VALUES (?, 'auto')").run(name);
+    db.query("INSERT INTO tags (name, kind) VALUES (?, ?)").run(name, kind === "manual" ? "manual" : kind === "ai" ? "ai" : "auto");
     t = db.query("SELECT * FROM tags WHERE name=?").get(name);
   }
   return t;
@@ -757,12 +793,12 @@ function normalize(r, source, starredAt) {
     license: r.license?.spdx_id || r.license?.key || "",
     archived: r.archived ? 1 : 0,
     is_fork: r.fork ? 1 : 0,
+    is_private: r.private ? 1 : 0,
     created_at: r.created_at || "",
     pushed_at: r.pushed_at || "",
     starred_at: starredAt || null,
     source,
     // 默认分支：fork 对比的 compare 两端都要写 owner:branch，缺它就比不了。
-    // 这里顺手落库，避免每个 fork 再单独打一次 /repos/:full_name。
     branch: r.default_branch || "",
     fetched_at: now(),
     last_seen_at: now(),
@@ -777,6 +813,13 @@ function saveRepo(raw, source, starredAt) {
   const bound = {};
   for (const [k, v] of Object.entries(row)) bound[`$${k}`] = v;
   upsertRepo.run(bound);
+  if (source === "starred") {
+    db.query("UPDATE repos SET is_starred=1, detached=0, detached_at=NULL WHERE id=?").run(row.id);
+  } else if (source === "fork") {
+    db.query("UPDATE repos SET is_own=1, is_fork=1, detached=0, detached_at=NULL WHERE id=?").run(row.id);
+  } else if (source === "own") {
+    db.query("UPDATE repos SET is_own=1, is_fork=0, detached=0, detached_at=NULL WHERE id=?").run(row.id);
+  }
   return row;
 }
 
@@ -961,54 +1004,61 @@ async function syncStarred({ incremental = true } = {}) {
   // 否则后面那些根本没扫到的仓库会被当成「上游没了」，整库误标。
   return { count, seen, full: !stop, since: stop ? lastNewest : null };
 }
-async function syncForks() {
+async function syncOwnedRepos() {
   const seen = new Set();
-  syncState.phase = "拉取 fork";
-  const me = await gh("/user");
-  if (!me || me.notFound || me.forbidden || !me.login) throw new Error("无法读取 /user，token 是否有效或权限不足？");
-  const login = me.login;
-  const data = await gh(`/users/${login}/repos?type=owner&affiliation=owner&per_page=100&sort=updated`);
-  if (!Array.isArray(data)) throw new Error("读取自己的仓库失败");
-  let forks = data.filter((r) => r.fork);
+  syncState.phase = "拉取自建与 Fork";
+  let login = LOGIN();
+  let endpoint;
+  if (currentToken()) {
+    const me = await gh("/user");
+    if (!me || me.notFound || me.forbidden || !me.login) throw new Error("无法读取 /user，token 是否有效或权限不足？");
+    login = me.login;
+    endpoint = "/user/repos?affiliation=owner&per_page=100&sort=updated";
+  } else {
+    if (!login) throw new Error("未配置 GITHUB_TOKEN，且不知道要读谁的仓库");
+    endpoint = `/users/${login}/repos?type=owner&per_page=100&sort=updated`;
+  }
+  const first = await gh(endpoint);
+  if (!Array.isArray(first)) throw new Error("读取自己的仓库失败");
+  let allRepos = first.slice();
   let page = 2;
-  // 分页补全。原写法 while (data.length === 100 || forks.length) 里的 data 是第一页的，
-  // 永不更新 → 条件退化成 while(true)，只靠 page>20 兜底，语义不明。这里显式记 full。
-  let full = data.length < 100;
+  let full = first.length < 100;
   while (!full) {
-    if (page > 20) { log("warn", "fork 超过 20 页，本次没翻完，跳过「已取消」判定"); break; }
-    const more = await gh(`/users/${login}/repos?type=owner&per_page=100&sort=updated&page=${page}`);
+    if (page > 20) { log("warn", "自有仓库超过 20 页，本次没翻完，跳过「已取消」判定"); break; }
+    const more = await gh(`${endpoint}&page=${page}`);
     if (!Array.isArray(more) || more.length === 0) { full = true; break; }
-    forks = forks.concat(more.filter((r) => r.fork));
+    allRepos = allRepos.concat(more);
     if (more.length < 100) { full = true; break; }
     page++;
   }
-  // fork 上游：列表接口不返回 parent（实测 25 个 fork 全无该字段），按需单独查详情。
-  // 拆成两阶段：先分块写库（事务 + 块间让出），再逐个补上游（每次都是网络往返，
-  // 天然让出事件循环）。原来写库与网络调用交错在一个 for 里，遇到上游已知道的
-  // fork 就一路同步写下去，事件循环仍会被卡住。
-  let count = 0;
+  // 拆成两阶段：先分块写库，再按需补 fork 的上游信息
+  let ownCount = 0;
+  let forkCount = 0;
   const needUpstream = [];
-  await writeChunked(forks, (r) => {
+  await writeChunked(allRepos, (r) => {
     let row;
+    const kind = r.fork ? "fork" : "own";
     try {
-      row = saveRepo(r, "fork", null);
+      row = saveRepo(r, kind, null);
     } catch (e) {
-      log("warn", `跳过 fork ${r?.full_name || "未知"}：${e.message}`);
+      log("warn", `跳过仓库 ${r?.full_name || "未知"}：${e.message}`);
       return;
     }
     if (!row) return;
     seen.add(row.id);
     const tags = applyAutoTags(row);
     for (const t of tags) addRepoTag.run(row.id, tagByName(t).id, "auto");
-    const known = db.query("SELECT upstream FROM repos WHERE id=?").get(row.id);
-    if (!known?.upstream) needUpstream.push(row);
-    count++;
-    syncState.done = count;
-    if (count % 10 === 0) broadcast({ type: "progress", ...syncState });
+    if (r.fork) {
+      forkCount++;
+      const known = db.query("SELECT upstream FROM repos WHERE id=?").get(row.id);
+      if (!known?.upstream) needUpstream.push(row);
+    } else {
+      ownCount++;
+    }
+    syncState.done = ownCount + forkCount;
+    if ((ownCount + forkCount) % 10 === 0) broadcast({ type: "progress", ...syncState });
   });
   for (const row of needUpstream) {
-    // gh() 对被 GitHub 封禁/无权限的仓库返回 {forbidden:true}（非 throw），
-    // 跳过上游查询即可，别让它中断整轮同步。
     const detail = await gh(`/repos/${row.full_name}`);
     if (detail?.forbidden) {
       log("warn", `跳过 fork ${row.full_name} 上游查询：${detail.message}`);
@@ -1017,55 +1067,60 @@ async function syncForks() {
       if (up) db.query("UPDATE repos SET upstream=? WHERE id=?").run(up, row.id);
     }
   }
-  return { count, login, seen, full };
+  return { count: forkCount, ownCount, forkCount, login, seen, full };
 }
 
 /**
- * 同步收尾：把「库里有、但这一轮上游没列到」的 starred/fork 标记为 detached。
- *
- * 为什么必须做：upsert 只会更新/新增，从不删除。用户在 GitHub 上取消了 star，
- * 本地库里那条记录会永远留着，列表越用越脏，且和 GitHub 上的真实状态对不上。
- *
- * 为什么不能直接 DELETE：本地挂着手写备注、自定义标签、待读/放弃标记、README 缓存，
- * 删掉就没了。改成打标记 + 默认不展示，用户想找回还能在「已取消」里看见。
- *
- * 前提条件（缺一不可，否则会把整库误标）：
- *   ① 这一轮真的跑完了（不是中途抛错中断）
- *   ② 这一轮确实从头翻到了尾（incremental 提前 StopPaging 时不能判）
- *   ③ 上游至少返回了 1 条（空结果几乎都是接口异常，不是用户清空了收藏）
+ * 同步收尾：把「库里有、但这一轮上游没列到」的对应身份位解绑。
+ * 只有当一个仓库既不是 starred 也不是 own/fork 时，才标记为 detached=1。
  */
-function markDetached(source, seen, full, since) {
-  // 没翻到底就别判：只扫了前几页，后面全是「没扫到」而不是「上游没了」。
-  // 唯一的例外是增量同步：它虽然提前刹车，但扫过的区间是完整的——
-  // /user/starred 按 starred_at 倒序返回，扫到 oldest 就停，所以 [oldest, now] 这一段的
-  // 每一页都翻过了。落在这一段里却没出现的，就是真取消了。
-  if (!full && !since) { log("info", `${source}：本次未翻到底，跳过「已取消」判定`); return 0; }
+function markDetached(kind, seen, full, since) {
+  if (!full && !since) { log("info", `${kind}：本次未翻到底，跳过「已取消」判定`); return 0; }
   if (!seen || seen.size === 0) return 0;
-  // 只处理这一轮扫过的那类：star 轮就只判 starred，fork 轮只判 fork。
-  // 混着判会把「只同步了 star」时所有 fork 全标成已取消。
-  let sql = "SELECT id FROM repos WHERE source=? AND COALESCE(detached,0)=0";
-  const args = [source];
-  if (!full && since) {
-    sql += " AND starred_at IS NOT NULL AND starred_at >= ?";
-    args.push(since);
-  }
-  const rows = db.query(sql).all(...args);
-  const gone = rows.map((r) => r.id).filter((id) => !seen.has(id));
-  if (gone.length === 0) return 0;
-  const upd = db.prepare("UPDATE repos SET detached=1, detached_at=? WHERE id=?");
   const ts = now();
-  db.transaction(() => {
-    for (const id of gone) upd.run(ts, id);
-  })();
-  log("info", `${source}：上游已无 ${gone.length} 个（取消 star / 删了仓库），已标记 detached${full ? "" : `（增量区间 ${String(since).slice(0, 10)} 起）`}`);
-  return gone.length;
+  let goneIds = [];
+  if (kind === "starred") {
+    let sql = "SELECT id, is_own FROM repos WHERE COALESCE(is_starred,0)=1 AND COALESCE(detached,0)=0";
+    const args = [];
+    if (!full && since) {
+      sql += " AND starred_at IS NOT NULL AND starred_at >= ?";
+      args.push(since);
+    }
+    const rows = db.query(sql).all(...args);
+    const gone = rows.filter((r) => !seen.has(r.id));
+    if (!gone.length) return 0;
+    const clearStar = db.prepare("UPDATE repos SET is_starred=0 WHERE id=?");
+    const detach = db.prepare("UPDATE repos SET is_starred=0, detached=1, detached_at=? WHERE id=?");
+    db.transaction(() => {
+      for (const r of gone) {
+        if (r.is_own) clearStar.run(r.id);
+        else detach.run(ts, r.id);
+      }
+    })();
+    goneIds = gone.map((r) => r.id);
+  } else {
+    const rows = db.query("SELECT id, is_starred FROM repos WHERE COALESCE(is_own,0)=1 AND COALESCE(detached,0)=0").all();
+    const gone = rows.filter((r) => !seen.has(r.id));
+    if (!gone.length) return 0;
+    const clearOwn = db.prepare("UPDATE repos SET is_own=0 WHERE id=?");
+    const detach = db.prepare("UPDATE repos SET is_own=0, detached=1, detached_at=? WHERE id=?");
+    db.transaction(() => {
+      for (const r of gone) {
+        if (r.is_starred) clearOwn.run(r.id);
+        else detach.run(ts, r.id);
+      }
+    })();
+    goneIds = gone.map((r) => r.id);
+  }
+  log("info", `${kind}：上游已无 ${goneIds.length} 个，已更新身份/解绑${full ? "" : `（增量区间 ${String(since).slice(0, 10)} 起）`}`);
+  return goneIds.length;
 }
 
 async function runSync(kind = "all") {
   if (syncState.running) return syncState;
   syncState = { running: true, kind, total: 0, done: 0, started_at: now(), error: null, phase: "启动" };
   broadcast({ type: "progress", ...syncState });
-  let stars = 0, forks = 0;
+  let stars = 0, forks = 0, owns = 0;
   let t0 = Date.now();
   try {
     let detached = 0;
@@ -1074,20 +1129,21 @@ async function runSync(kind = "all") {
       stars = r.count;
       setMeta("stars_synced_at", now());
       if (!LOGIN()) setMeta("login", process.env.RADAR_LOGIN || "");
-      // 增量同步会提前停止翻页，此时 seen 只是"最近的一部分"，拿它判谁消失了必然误杀
       detached += markDetached("starred", r.seen, r.full, r.since);
     }
-    if (kind === "all" || kind === "fork") {
-      const r = await syncForks();
-      forks = r.count;
+    if (kind === "all" || kind === "owned" || kind === "fork" || kind === "own") {
+      const r = await syncOwnedRepos();
+      forks = r.forkCount;
+      owns = r.ownCount;
       setMeta("forks_synced_at", now());
-      setMeta("login", r.login);
-      detached += markDetached("fork", r.seen, r.full);
+      setMeta("own_synced_at", now());
+      if (r.login) setMeta("login", r.login);
+      detached += markDetached("owned", r.seen, r.full);
     }
     syncState.detached = detached;
     setMeta("last_sync_ok", now());
     setMeta("last_sync_error", "");
-    log("info", `同步完成：star ${stars}，fork ${forks}，耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    log("info", `同步完成：star ${stars}，fork ${forks}，自建 ${owns}，耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   } catch (e) {
     syncState.error = e.message;
     // 失败也要盖时间戳：否则 last_sync_ok 一直停在很久以前，
@@ -1152,15 +1208,16 @@ async function adoptRepo(id) {
   return db.query("SELECT * FROM repos WHERE id=?").get(row.id);
 }
 
-/* ---------------------------------------------------------------- 发现：热门开源项目 */
 const CN_BLOCK = /(色情|博彩|赌博|代刷|刷单|外挂辅助售卖)/;
 
-// 发现页默认阈值与查询构建都在 lib/discover.mjs：纯函数，可单测。
-// （拼 GitHub 搜索语法时一个负号就能把 query 玩坏，得靠测试守边界。）
 async function discover({ sort = "stars", q = "", stars, days, per_page = 30, page = 1 } = {}) {
   const { query, sortField } = buildDiscoverQuery({ sort, q, stars, days });
   const data = await gh(`/search/repositories?q=${encodeURIComponent(query)}&sort=${sortField}&order=desc&per_page=${per_page}&page=${page}`, { maxWaitMs: 20_000 });
   if (data.notFound) return { items: [], total: 0, query };
+  const localByName = new Map();
+  for (const r of db.query("SELECT id, full_name, is_starred, detached FROM repos").all()) {
+    localByName.set(String(r.full_name || "").toLowerCase(), r);
+  }
   const items = (data.items || []).filter((r) => {
     const hay = `${r.full_name} ${r.description || ""} ${(r.topics || []).join(" ")}`;
     return !CN_BLOCK.test(hay);
@@ -1169,24 +1226,155 @@ async function discover({ sort = "stars", q = "", stars, days, per_page = 30, pa
     total: data.total_count || 0,
     query,
     rate: rateFor(rates, "search"),
-    items: items.map((r) => ({
-      id: r.id,
-      full_name: r.full_name,
-      html_url: r.html_url,
-      description: r.description,
-      language: r.language,
-      stars: r.stargazers_count,
-      forks: r.forks_count,
-      topics: r.topics || [],
-      pushed_at: r.pushed_at,
-      created_at: r.created_at,
-      license: r.license?.spdx_id || "",
-      homepage: r.homepage || "",
-      ...(() => {
-        const rd = ruleDigest(r);
-        return { digest: rd.digest.split("\n")[0], tags: rd.tags };
-      })(),
-    })),
+    items: items.map((r) => {
+      const local = localByName.get(String(r.full_name || "").toLowerCase());
+      const rd = ruleDigest(r);
+      return {
+        id: r.id,
+        full_name: r.full_name,
+        html_url: r.html_url,
+        description: r.description,
+        language: r.language,
+        stars: r.stargazers_count,
+        forks: r.forks_count,
+        topics: r.topics || [],
+        pushed_at: r.pushed_at,
+        created_at: r.created_at,
+        license: r.license?.spdx_id || "",
+        homepage: r.homepage || "",
+        is_starred: !!local && !!local.is_starred && !local.detached,
+        tags: rd.tags,
+      };
+    }),
+  };
+}
+
+async function adoptRepoByName(fullName) {
+  const fn = String(fullName || "").trim();
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(fn)) return null;
+  const exist = db.query("SELECT * FROM repos WHERE LOWER(full_name)=LOWER(?)").get(fn);
+  if (exist) return exist;
+  const ghRepo = await gh(`/repos/${fn}`, { maxWaitMs: 20_000 }).catch(() => null);
+  if (!ghRepo || !ghRepo.id || !ghRepo.full_name) return null;
+  const row = saveRepo(ghRepo, "discover", null);
+  if (!row) return null;
+  const tags = applyAutoTags(row);
+  for (const t of tags) {
+    const tag = tagByName(t);
+    addRepoTag.run(row.id, tag.id, "auto");
+  }
+  return db.query("SELECT * FROM repos WHERE id=?").get(row.id);
+}
+
+/* ---------------------------------------------------------------- GitHub 热门趋势（日/周/月） */
+const TRENDING_TTL_MS = 2 * 60 * 60 * 1000;
+
+async function fetchTrending({ since = "weekly", language = "", force = false } = {}) {
+  const period = normalizeSince(since);
+  const lang = normalizeTrendingLang(language);
+  const cacheKey = `${period}:${lang || "all"}`;
+
+  let cached = db.query("SELECT * FROM trending_cache WHERE cache_key=?").get(cacheKey);
+  const fresh = cached && (Date.now() - Date.parse(cached.fetched_at || "")) < TRENDING_TTL_MS;
+  let source = cached?.source || "github_trending";
+  let fetched_at = cached?.fetched_at || now();
+  let rawItems = null;
+  let fallbackReason = "";
+
+  if (!force && fresh) {
+    try { rawItems = JSON.parse(cached.payload || "[]"); } catch { rawItems = null; }
+  }
+
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    // 主通道：直抓 GitHub Trending HTML（带浏览器 UA，走统一 outboundFetch 代理）
+    try {
+      const url = `https://github.com/trending${trendingLangPath(lang)}?since=${period}`;
+      const res = await outboundFetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const html = await res.text();
+      const parsed = parseTrendingHtml(html, period);
+      if (!parsed.length) throw new Error("页面结构无匹配条目");
+      rawItems = parsed;
+      source = "github_trending";
+      fetched_at = now();
+    } catch (e) {
+      fallbackReason = e.message || "直连 Trending 失败";
+      log("warn", `GitHub Trending 抓取降级（${cacheKey}）：${fallbackReason}`);
+      // 兜底通道：GitHub Search API
+      const fb = buildTrendingFallbackQuery({ since: period, language: lang });
+      const data = await gh(`/search/repositories?q=${encodeURIComponent(fb.query)}&sort=stars&order=desc&per_page=25`, { maxWaitMs: 20_000 }).catch(() => null);
+      if (data?.items?.length) {
+        rawItems = data.items
+          .filter((r) => !CN_BLOCK.test(`${r.full_name} ${r.description || ""} ${(r.topics || []).join(" ")}`))
+          .map((r, idx) => ({
+            rank: idx + 1,
+            id: r.id,
+            full_name: r.full_name,
+            owner: r.owner?.login || String(r.full_name).split("/")[0] || "",
+            name: r.name,
+            html_url: r.html_url,
+            description: r.description || "",
+            language: r.language || "",
+            stars: r.stargazers_count || 0,
+            forks: r.forks_count || 0,
+            period_stars: 0,
+            since: period,
+            topics: r.topics || [],
+            created_at: r.created_at,
+          }));
+        source = "search_fallback";
+        fetched_at = now();
+      } else if (cached) {
+        // 若兜底也失败但有旧缓存，先展示旧缓存避免白屏
+        try { rawItems = JSON.parse(cached.payload || "[]"); } catch { rawItems = []; }
+        source = cached.source || "github_trending";
+        fetched_at = cached.fetched_at;
+      } else {
+        throw new Error(`获取热门榜失败：${fallbackReason}`);
+      }
+    }
+    if (Array.isArray(rawItems) && rawItems.length > 0 && !(!force && fresh)) {
+      db.query(`INSERT OR REPLACE INTO trending_cache (cache_key, since, language, source, payload, fetched_at)
+        VALUES (?,?,?,?,?,?)`).run(cacheKey, period, lang, source, JSON.stringify(rawItems), fetched_at);
+    }
+  }
+
+  // 与本地库状态对齐：标出已 Star / 已入库 / 本地 id / AI 或手工简介
+  const localByName = new Map();
+  for (const r of db.query("SELECT id, full_name, is_starred, is_own, is_fork, detached, digest, digest_src, source FROM repos").all()) {
+    localByName.set(String(r.full_name || "").toLowerCase(), r);
+  }
+  const items = rawItems.map((it) => {
+    const local = localByName.get(String(it.full_name || "").toLowerCase());
+    const rd = ruleDigest({ ...it, topics: it.topics || [] });
+    return {
+      ...it,
+      in_library: !!local && (!!local.is_starred || !!local.is_own) && !local.detached,
+      is_starred: !!local && !!local.is_starred && !local.detached,
+      local_id: local?.id || it.id || null,
+      digest: local && (local.digest_src === "ai" || local.digest_src === "manual") ? local.digest : "",
+      digest_src: local?.digest_src || "",
+      tags: rd.tags,
+    };
+  });
+  return {
+    since: period,
+    since_label: SINCE_META[period].label,
+    language: lang,
+    languages: TRENDING_LANGUAGES,
+    source,
+    cached: !force && fresh,
+    fallback_reason: fallbackReason,
+    fetched_at,
+    count: items.length,
+    items,
   };
 }
 
@@ -1195,8 +1383,8 @@ async function checkReleases(limit = 25) {
   const rows = db
     .query(
       `SELECT id, full_name, pushed_at FROM repos
-        WHERE source='starred' AND archived=0 AND COALESCE(detached,0)=0
-        ORDER BY stars DESC LIMIT ?`
+        WHERE (COALESCE(is_starred,0)=1 OR COALESCE(is_own,0)=1) AND archived=0 AND COALESCE(detached,0)=0
+        ORDER BY pushed_at DESC LIMIT ?`
     )
     .all(limit);
   let changed = 0;
@@ -1210,16 +1398,18 @@ async function checkReleases(limit = 25) {
         name: d.name || d.tag_name,
         published_at: d.published_at,
         url: d.html_url,
+        body: String(d.body || "").trim().slice(0, 400),
       };
       if (!prev) {
-        db.query("INSERT INTO releases (repo_id,tag,name,published_at,url,checked_at) VALUES (?,?,?,?,?,?)")
-          .run(r.id, item.tag, item.name, item.published_at, item.url, now());
+        db.query("INSERT INTO releases (repo_id,tag,name,published_at,url,checked_at,body) VALUES (?,?,?,?,?,?,?)")
+          .run(r.id, item.tag, item.name, item.published_at, item.url, now(), item.body);
+        changed++;
       } else if (prev.tag !== item.tag) {
-        db.query("UPDATE releases SET tag=?,name=?,published_at=?,url=?,checked_at=? WHERE repo_id=?")
-          .run(item.tag, item.name, item.published_at, item.url, now(), r.id);
+        db.query("UPDATE releases SET tag=?,name=?,published_at=?,url=?,checked_at=?,body=? WHERE repo_id=?")
+          .run(item.tag, item.name, item.published_at, item.url, now(), item.body, r.id);
         changed++;
       } else {
-        db.query("UPDATE releases SET checked_at=? WHERE repo_id=?").run(now(), r.id);
+        db.query("UPDATE releases SET checked_at=?, body=COALESCE(NULLIF(?,''), body) WHERE repo_id=?").run(now(), item.body, r.id);
       }
       await sleep(100);
     } catch (e) {
@@ -1244,16 +1434,15 @@ const MIME = {
 };
 // 未登录也要能取到的页面资源：登录页自身 + 它引用的 css/js + 主题预览页。
 // 新增 public/ 下的页面资源时，记得加进这里，否则未登录访问会被 302 回 /login。
-const PAGE_ALIAS = { "/login": "login.html", "/themes": "themes.html" };
+const PAGE_ALIAS = { "/login": "login.html" };
 
 const ASSET_FILES = new Set([
   "login.html", "login.js",
-  "themes.html", "themes.css", "themes.js",
-  "app.css", "app.js", "md.js", "rules.js", "ai.js",
+  "app.css", "app.js", "md.js", "rules.js", "ai.js", "proxy.js",
   // 图标与站点清单：登录页也要能取到，否则未登录时是破图标
   "favicon.ico", "favicon-16.png", "favicon-32.png",
   "apple-touch-icon.png", "icon-192.png", "icon-512.png",
-  "icon.svg", "logo.svg", "manifest.webmanifest",
+  "icon.svg", "logo.svg", "logo-mark-dark.svg", "logo-mark-light.svg", "manifest.webmanifest",
 ]);
 
 const json = (obj, status = 200) =>
@@ -1296,55 +1485,42 @@ const UPDATABLE = new Set(["digest", "homepage", "note"]);
 // WHERE 构造拆出来，让「列表」和「侧栏计数」用同一套判据。
 // 之前侧栏的 4 个库计数直接 GROUP BY source 数，既没排除 source='discover'，
 // 也没管 archived —— 「全部 294」和实际列表条数对不上就是这么来的。
-function repoWhere({ q = "", source = "", tag = "", tags = "", lang = "", scope = "all", view = "" }) {
+function repoWhere({ q = "", source = "", tag = "", tags = "", lang = "", scope = "all", view = "", visibility = "" }) {
   const where = [];
   const args = [];
-  // hidden 谓词按 scope/source 组合显式构造。曾用 where[indexOf(...)] 改写，
-  // scope=hidden 时那项根本没 push，indexOf 返回 -1 → where[-1]=... 无效，
-  // 隐藏过滤消失，scope=hidden 会返回全部仓库（实测 226 条）。
   const wantHidden = scope === "hidden" || source === "hidden";
-  // 「已取消」= 本地库里有、但这一轮同步上游没再列到（远端取消 star / 仓库被删）。
-  // 默认视图必须排掉它们，否则会出现「GitHub 上已经不 star 了，本地列表还挂着」的对不上。
   const wantDetached = scope === "detached" || source === "detached";
+  const effectiveScope = scope && scope !== "all" ? scope : (source || "all");
   where.push(wantHidden ? "h.repo_id IS NOT NULL" : "h.repo_id IS NULL");
-  // 「已隐藏」是用户主动的操作，它的语义是「我隐藏了哪些」——不该被 detached 再过滤一遍，
-  // 否则一个既隐藏、上游又取消了的仓库会两个入口都看不到，等于凭空消失。
-  // 反过来「已取消」排掉 hidden，因为那些在「已隐藏」里已经看得到了，不重复出现。
-  // 「已放弃」也是用户主动的操作，和「已隐藏」同理：dropped+detached、dropped+hidden
-  // 这两种组合如果两边各过滤一次，记录会在所有视图里都取不到——点了放弃就再也找不回来。
-  // 判据：任一用户主动视图（hidden / detached / dropped）下，不再叠加别的标志位过滤。
   if (!wantHidden) {
     where.push(wantDetached ? "COALESCE(r.detached,0) = 1" : "COALESCE(r.detached,0) = 0");
   }
-  if (source === "starred" || source === "fork" || source === "discover") {
-    where.push("r.source = ?"); args.push(source);
+  if (effectiveScope === "starred") {
+    where.push("COALESCE(r.is_starred,0) = 1");
+  } else if (effectiveScope === "fork") {
+    where.push("COALESCE(r.is_own,0) = 1 AND COALESCE(r.is_fork,0) = 1");
+  } else if (effectiveScope === "own") {
+    where.push("COALESCE(r.is_own,0) = 1 AND COALESCE(r.is_fork,0) = 0");
+  } else if (effectiveScope === "discover") {
+    where.push("r.source = 'discover'");
   } else if (!wantHidden && !wantDetached) {
-    // 默认「全部」视图不掺发现页收编的临时仓库，只在我明确点「发现过的」时出现
-    where.push("r.source != 'discover'");
+    where.push("(COALESCE(r.is_starred,0) = 1 OR COALESCE(r.is_own,0) = 1)");
   }
-  // 视图过滤：待读 / 已放弃 / 停滞。三个都是 r 表上的标志位或时间，不需要额外 join。
-  // 待读同理：标了待读、上游又取消 star 的仓库，在「待读队列」里必须还能找到，
-  // 否则用户既想看又看不到。所以 view=toread 时把上面的 detached 谓词撤掉。
+  if (visibility === "public") where.push("COALESCE(r.is_private,0) = 0");
+  else if (visibility === "private") where.push("COALESCE(r.is_private,0) = 1");
+  else if (visibility === "archived") where.push("COALESCE(r.archived,0) = 1");
   if (view === "toread") {
     const i = where.findIndex((w) => w.includes("r.detached"));
     if (i >= 0) where.splice(i, 1);
-    where.push("r.toread = 1 AND r.dropped = 0");
+    where.push("r.toread = 1 AND COALESCE(r.dropped,0) = 0");
   } else if (view === "dropped") {
     const i = where.findIndex((w) => w.includes("r.detached"));
     if (i >= 0) where.splice(i, 1);
-    where.push("r.dropped = 1");
-  }
-  else if (view === "stale") {
-    // 归档或 180 天没推送。和 lib/insight.mjs 的 stagnation() 用同一判据，
-    // 服务端用 SQL 是为了能在库内直接过滤 228 条，不必全拉回内存。
-    // 必须排除已放弃的：/api/status 的 viewCount.stale 就是这么算的，
-    // 这边漏了会出现「侧栏写 12、点进去 15 个」。
+    where.push("COALESCE(r.dropped,0) = 1");
+  } else if (view === "stale") {
     where.push("COALESCE(r.dropped,0) = 0 AND (r.archived = 1 OR (r.pushed_at IS NOT NULL AND r.pushed_at != '' AND r.pushed_at < ?))");
     args.push(new Date(Date.now() - 180 * 86400000).toISOString());
-  } else if (!wantHidden) {
-    // 其他视图默认不显示已放弃的（它们只在「已放弃」里出现）。
-    // 但「已隐藏」视图不能叠这条：既隐藏又放弃的仓库会两个入口都取不到，
-    // 用户点完放弃就再也找不到它、也就无法恢复。
+  } else if (!wantHidden && !wantDetached) {
     where.push("COALESCE(r.dropped,0) = 0");
   }
   if (lang) { where.push("r.language = ?"); args.push(lang); }
@@ -1353,7 +1529,6 @@ function repoWhere({ q = "", source = "", tag = "", tags = "", lang = "", scope 
     ...(tag ? [String(tag).trim()] : []),
   ])];
   for (const tg of tagList) {
-    // 点父标签要能带出子标签下的仓库，否则两级分组等于白做；多标签逐条 EXISTS 实现交集
     where.push(`EXISTS (SELECT 1 FROM repo_tags rt JOIN tags t ON t.id=rt.tag_id
       WHERE rt.repo_id=r.id AND (t.name=? OR t.parent=?))`);
     args.push(tg, tg);
@@ -1367,25 +1542,21 @@ function repoWhere({ q = "", source = "", tag = "", tags = "", lang = "", scope 
   return { where, args };
 }
 
-function repoList({ q = "", source = "", tag = "", tags = "", lang = "", sort = "stars", scope = "all", view = "", limit = 5000 }) {
-  // limit 来自查询参数，直接拼进 SQL 会得到 LIMIT NaN（实测 500 no such column: NaN），
-  // 超大值还会拖出全表。收敛成 1..2000 的有限整数。
+function repoList({ q = "", source = "", tag = "", tags = "", lang = "", sort = "stars", scope = "all", view = "", visibility = "", limit = 5000 }) {
   limit = Math.min(2000, Math.max(1, Math.trunc(Number(limit)) || 500));
-  const { where, args } = repoWhere({ q, source, tag, tags, lang, scope, view });
+  const { where, args } = repoWhere({ q, source, tag, tags, lang, scope, view, visibility });
   const orderMap = {
     stars: "r.stars DESC",
     pushed: "r.pushed_at DESC",
-    starred: "r.starred_at DESC",
+    starred: "COALESCE(NULLIF(r.starred_at,''), r.pushed_at) DESC",
     name: "r.full_name ASC",
     forked: "r.forks DESC",
   };
   const order = orderMap[sort] || orderMap.stars;
-  // 列表不返回 readme 整列：那是最多 200000 字符的 markdown，500 行就是 100MB 响应体。
-  // 列表页从来不用它（只有抽屉的 /api/repo/:id/readme 才取），排除后响应体小两个数量级。
-  // 显式列名而不是 r.*，将来加列也不会意外把大字段带出来。
   const LIST_COLS = `r.id, r.full_name, r.owner, r.name, r.html_url, r.description, r.homepage,
     r.language, r.topics, r.stars, r.forks, r.issues, r.watchers, r.size_kb, r.license,
-    r.archived, r.is_fork, r.created_at, r.pushed_at, r.starred_at, r.source, r.upstream,
+    r.archived, r.is_fork, r.is_starred, r.is_own, r.is_private, r.branch, r.default_branch,
+    r.created_at, r.pushed_at, r.starred_at, r.source, r.upstream,
     r.digest, r.digest_src, r.fetched_at, r.note, r.toread, r.opened_at, r.open_count,
     r.dropped, r.fork_behind, r.fork_ahead, r.fork_checked_at, r.last_seen_at,
     r.detached, r.detached_at`;
@@ -1567,20 +1738,28 @@ const server = Bun.serve({
         const staleCutoff = new Date(Date.now() - 180 * 86400000).toISOString();
         const vc = db.query(`
           SELECT
-            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source!='discover' AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS all_n,
-            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source='starred' AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS starred_n,
-            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source='fork' AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS fork_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND (COALESCE(r.is_starred,0)=1 OR COALESCE(r.is_own,0)=1) AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS all_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND COALESCE(r.is_starred,0)=1 AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS starred_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND COALESCE(r.is_own,0)=1 AND COALESCE(r.is_fork,0)=1 AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS fork_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND COALESCE(r.is_own,0)=1 AND COALESCE(r.is_fork,0)=0 AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS own_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND COALESCE(r.is_own,0)=1 AND COALESCE(r.is_fork,0)=1 AND COALESCE(r.dropped,0)=0 AND COALESCE(r.fork_behind,0)>0 THEN 1 ELSE 0 END), 0) AS fork_behind_n,
             COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source='discover' AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS discover_n,
             COALESCE(SUM(CASE WHEN h.repo_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS hidden_n,
-            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=1 AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS detached_n,
-            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND r.source!='discover' AND r.toread=1 AND r.dropped=0 THEN 1 ELSE 0 END), 0) AS toread_n,
-            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND r.source!='discover' AND r.dropped=1 THEN 1 ELSE 0 END), 0) AS dropped_n,
-            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source!='discover' AND COALESCE(r.dropped,0)=0 AND (r.archived=1 OR (r.pushed_at IS NOT NULL AND r.pushed_at!='' AND r.pushed_at < ?)) THEN 1 ELSE 0 END), 0) AS stale_n
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=1 THEN 1 ELSE 0 END), 0) AS detached_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND (COALESCE(r.is_starred,0)=1 OR COALESCE(r.is_own,0)=1) AND COALESCE(r.toread,0)=1 AND COALESCE(r.dropped,0)=0 THEN 1 ELSE 0 END), 0) AS toread_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND (COALESCE(r.is_starred,0)=1 OR COALESCE(r.is_own,0)=1) AND COALESCE(r.dropped,0)=1 THEN 1 ELSE 0 END), 0) AS dropped_n,
+            COALESCE(SUM(CASE WHEN h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND (COALESCE(r.is_starred,0)=1 OR COALESCE(r.is_own,0)=1) AND COALESCE(r.dropped,0)=0 AND (r.archived=1 OR (r.pushed_at IS NOT NULL AND r.pushed_at!='' AND r.pushed_at < ?)) THEN 1 ELSE 0 END), 0) AS stale_n
           FROM repos r LEFT JOIN hidden h ON h.repo_id = r.id
         `).get(staleCutoff);
+        const cleanupRows = db.query(`SELECT id, pushed_at, archived, open_count, opened_at, starred_at, dropped FROM repos r
+          WHERE COALESCE(r.detached,0)=0 AND (COALESCE(r.is_starred,0)=1 OR COALESCE(r.is_own,0)=1)
+            AND r.id NOT IN (SELECT repo_id FROM hidden)`).all();
+        const cleanupN = cleanupCandidates(cleanupRows, Date.now(), { idleDays: 365, neverOpenedDays: 180 }).length;
         const viewCount = {
-          all: vc.all_n, starred: vc.starred_n, fork: vc.fork_n, discover: vc.discover_n,
-          hidden: vc.hidden_n, detached: vc.detached_n, toread: vc.toread_n, dropped: vc.dropped_n, stale: vc.stale_n,
+          all: vc.all_n, starred: vc.starred_n, fork: vc.fork_n, own: vc.own_n,
+          fork_behind: vc.fork_behind_n, discover: vc.discover_n,
+          hidden: vc.hidden_n, detached: vc.detached_n, toread: vc.toread_n,
+          dropped: vc.dropped_n, stale: vc.stale_n, cleanup: cleanupN,
         };
         const tagMeta = db.query("SELECT id, name, kind, color, parent FROM tags ORDER BY COALESCE(parent,''), name").all();
         const tagRepos = new Map();
@@ -1596,7 +1775,7 @@ const server = Bun.serve({
           JOIN tags t ON t.id = rt.tag_id
           JOIN repos r ON r.id = rt.repo_id
           LEFT JOIN hidden h ON h.repo_id = r.id
-          WHERE h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND r.source != 'discover' AND COALESCE(r.dropped,0)=0
+          WHERE h.repo_id IS NULL AND COALESCE(r.detached,0)=0 AND (COALESCE(r.is_starred,0)=1 OR COALESCE(r.is_own,0)=1) AND COALESCE(r.dropped,0)=0
         `).all()) {
           addTagRepo(rt.name, rt.repo_id);
           if (rt.parent) addTagRepo(rt.parent, rt.repo_id);
@@ -1605,7 +1784,7 @@ const server = Bun.serve({
           .sort((a, b) => (a.parent || "").localeCompare(b.parent || "") || b.n - a.n || a.name.localeCompare(b.name));
         const langs = db.query(`
           SELECT language, COUNT(*) n FROM repos r
-          WHERE language != '' AND COALESCE(dropped,0) = 0 AND source != 'discover'
+          WHERE language != '' AND COALESCE(dropped,0) = 0 AND (COALESCE(is_starred,0)=1 OR COALESCE(is_own,0)=1)
             AND COALESCE(detached,0) = 0 AND id NOT IN (SELECT repo_id FROM hidden)
           GROUP BY language ORDER BY n DESC LIMIT 40`).all();
         return json({
@@ -1613,28 +1792,15 @@ const server = Bun.serve({
           authed: !!sessionInfo(req),
           token_source: ENV_TOKEN ? "env" : runtimeToken ? "login" : "none",
           token: currentToken() ? "已配置" : "未配置（匿名 60 次/小时）",
-          // rate 指 core 桶（同步/详情走的都是 core），另外给全量桶供界面按需取
           rate: rateFor(rates, "core"),
-          // 每个桶都过一遍 rateFor：窗口已翻篇的桶余量回满并标 expired，
-          // 否则 /api/status 会把过期数字原样吐给界面（实测 search 停在 28 而窗口早过了）。
           rates: Object.fromEntries(Object.keys(rates).map((k) => [k, rateFor(rates, k)])),
           rate_text: rateText(rateFor(rates, "core")),
-          counts: {
-            all: viewCount.all,
-            starred: viewCount.starred,
-            fork: viewCount.fork,
-            discover: viewCount.discover,
-            hidden: viewCount.hidden,
-            detached: viewCount.detached,
-            toread: viewCount.toread,
-            dropped: viewCount.dropped,
-            stale: viewCount.stale,
-          },
+          counts: viewCount,
           stars_synced_at: getMeta("stars_synced_at"),
           forks_synced_at: getMeta("forks_synced_at"),
+          own_synced_at: getMeta("own_synced_at"),
           releases_checked_at: getMeta("releases_checked_at"),
           sync: syncState,
-          // 前端据此决定抽屉里显示「问 AI」输入框还是「去配置」引导
           ai_enabled: getAiConfig().enabled,
           ai_model: getAiConfig().model,
           tags,
@@ -1647,6 +1813,94 @@ const server = Bun.serve({
       if (p === "/api/repos") {
         const rows = repoList(Object.fromEntries(u.searchParams));
         return json({ count: rows.length, items: rows });
+      }
+
+      /* ---- 按 full_name 打开或收编单仓（供 Trending 等无 ID 场景使用） ---- */
+      if (p === "/api/repo/by-name") {
+        const fn = String(u.searchParams.get("full_name") || "").trim();
+        const row = await adoptRepoByName(fn);
+        if (!row) return json({ error: "找不到该仓库或无法访问" }, 404);
+        return json({ id: row.id, full_name: row.full_name });
+      }
+
+      /* ---- 自建仓库元数据回写 GitHub ---- */
+      const mRepoGh = p.match(/^\/api\/repo\/(\d+)\/github$/);
+      if (mRepoGh && req.method === "PATCH") {
+        const tk = currentToken();
+        if (!tk) return json({ error: "未配置 GitHub token，无法回写仓库信息" }, 401);
+        const id = Number(mRepoGh[1]);
+        const row = db.query("SELECT * FROM repos WHERE id=?").get(id);
+        if (!row) return json({ error: "not found" }, 404);
+        if (!row.is_own) return json({ error: "仅支持编辑你自己的仓库（is_own=1）" }, 403);
+        const b = await req.json().catch(() => ({}));
+        const patch = {};
+        if (b.description !== undefined) patch.description = String(b.description || "").slice(0, 350);
+        if (b.homepage !== undefined) patch.homepage = String(b.homepage || "").trim().slice(0, 250);
+        const ghHeaders = {
+          Authorization: `Bearer ${tk}`,
+          "User-Agent": "open-source-radar",
+          Accept: "application/vnd.github+json",
+          "Content-Type": "application/json",
+          "X-GitHub-Api-Version": "2022-11-28",
+        };
+        if (Object.keys(patch).length > 0) {
+          const r = await outboundFetch(`${GH}/repos/${row.full_name}`, {
+            method: "PATCH", headers: ghHeaders, body: JSON.stringify(patch), signal: AbortSignal.timeout(20000),
+          });
+          if (!r.ok) {
+            const msg = await r.text().catch(() => "");
+            return json({ error: `GitHub 更新失败（HTTP ${r.status}）：${msg.slice(0, 160)}` }, r.status === 403 ? 403 : 502);
+          }
+          const updated = await r.json().catch(() => ({}));
+          db.query("UPDATE repos SET description=?, homepage=? WHERE id=?")
+            .run(updated.description ?? patch.description ?? row.description, updated.homepage ?? patch.homepage ?? row.homepage, id);
+        }
+        if (Array.isArray(b.topics)) {
+          const cleanTopics = [...new Set(b.topics.map((x) => String(x || "").trim().toLowerCase()).filter(Boolean))].slice(0, 20);
+          const tr = await outboundFetch(`${GH}/repos/${row.full_name}/topics`, {
+            method: "PUT", headers: ghHeaders, body: JSON.stringify({ names: cleanTopics }), signal: AbortSignal.timeout(20000),
+          });
+          if (!tr.ok) {
+            const msg = await tr.text().catch(() => "");
+            return json({ error: `Topics 更新失败（HTTP ${tr.status}）：${msg.slice(0, 160)}` }, 502);
+          }
+          db.query("UPDATE repos SET topics=? WHERE id=?").run(JSON.stringify(cleanTopics), id);
+        }
+        log("info", `已回写 GitHub 仓库元数据：${row.full_name}`);
+        return json({ ok: true, repo: db.query("SELECT * FROM repos WHERE id=?").get(id) });
+      }
+
+      /* ---- Fork 一键同步上游（merge-upstream） ---- */
+      if (p === "/api/fork/sync" && req.method === "POST") {
+        const tk = currentToken();
+        if (!tk) return json({ error: "未配置 GitHub token，无法同步上游" }, 401);
+        const b = await req.json().catch(() => ({}));
+        const id = Number(b.id);
+        if (!Number.isInteger(id) || id <= 0) return json({ error: "bad id" }, 400);
+        const row = db.query("SELECT * FROM repos WHERE id=?").get(id);
+        if (!row) return json({ error: "not found" }, 404);
+        if (!row.is_fork || !row.is_own) return json({ error: "该仓库不是你的 Fork" }, 400);
+        const branch = String(b.branch || row.default_branch || row.branch || "main").trim();
+        const res = await outboundFetch(`${GH}/repos/${row.full_name}/merge-upstream`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${tk}`,
+            "User-Agent": "open-source-radar",
+            Accept: "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+          },
+          body: JSON.stringify({ branch }),
+          signal: AbortSignal.timeout(20000),
+        }).catch((e) => ({ ok: false, status: 0, _err: e.message }));
+        if (res._err) return json({ error: `连不上 GitHub：${res._err}` }, 502);
+        const body = await res.json().catch(() => ({}));
+        if (res.status === 409) return json({ error: "与上游存在合并冲突，请在 GitHub 页面手动解决" }, 409);
+        if (res.status === 403) return json({ error: "权限不足：请确保 Token 具备 repo / public_repo 写权限" }, 403);
+        if (!res.ok) return json({ error: body.message || `同步失败（HTTP ${res.status}）` }, 502);
+        db.query("UPDATE repos SET fork_behind=0, fork_checked_at=?, pushed_at=? WHERE id=?").run(now(), now(), id);
+        log("info", `Fork 已同步上游：${row.full_name} (${branch})`);
+        return json({ ok: true, message: body.message || "已与上游同步", merge_type: body.merge_type || "" });
       }
 
       /* ---- 单仓 ---- */
@@ -1766,7 +2020,7 @@ const server = Bun.serve({
         // 上游已取消(detached)、发现页收编(discover)、已隐藏 都不该出现在清理清单里——
         // 它们要么已经不在我的收藏里，要么本来就是别人的仓库。
         const rows = db.query(`SELECT * FROM repos r
-          WHERE COALESCE(r.detached,0)=0 AND r.source != 'discover'
+          WHERE COALESCE(r.detached,0)=0 AND (COALESCE(r.is_starred,0)=1 OR COALESCE(r.is_own,0)=1)
             AND r.id NOT IN (SELECT repo_id FROM hidden)`).all();
         const cand = cleanupCandidates(rows, Date.now(), {
           // 直接 Number("abc") 是 NaN，会让判定全为 false 或全为 true，
@@ -2124,37 +2378,59 @@ const server = Bun.serve({
         return json({ ok: true, tag_id: tagId });
       }
 
-      /* ---- 收藏 / 取消收藏（真写 GitHub） ---- */
+      /* ---- 收藏 / 取消收藏（真写 GitHub，支持从 Trending 直接按 full_name Star） ---- */
       if (p === "/api/star" && req.method === "POST") {
         const tkStar = currentToken();
         if (!tkStar) return json({ error: "未登录或未配置 token，无法写回 GitHub" }, 401);
         const b = await req.json().catch(() => ({}));
-        const row = db.query("SELECT * FROM repos WHERE id=?").get(Number(b.id));
-        if (!row) return json({ error: "not found" }, 404);
-        const url = `${GH}/user/starred/${row.full_name}`;
+        const wantStar = b.starred !== false;
+        let row = b.id ? db.query("SELECT * FROM repos WHERE id=?").get(Number(b.id)) : null;
+        let targetFullName = row?.full_name || String(b.full_name || "").trim();
+        if (!row && targetFullName) {
+          row = db.query("SELECT * FROM repos WHERE LOWER(full_name)=LOWER(?)").get(targetFullName);
+        }
+        if (!targetFullName || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(targetFullName)) {
+          return json({ error: "缺少有效的仓库名或 id" }, 400);
+        }
+        const url = `${GH}/user/starred/${targetFullName}`;
         const res = await outboundFetch(url, {
-          method: b.starred === false ? "DELETE" : "PUT",
+          method: wantStar ? "PUT" : "DELETE",
           headers: {
             Authorization: `Bearer ${tkStar}`,
             "User-Agent": "open-source-radar",
             Accept: "application/vnd.github+json",
             "Content-Length": "0",
           },
-          // 写 GitHub 也要有超时：网络黑洞时裸 fetch 会挂到连接层超时（数分钟），
-          // 期间前端只看到按钮无反应。
           signal: AbortSignal.timeout(20000),
         }).catch((e) => ({ ok: false, status: 0, _err: e.message }));
-        log(res.ok ? "info" : "error", `${b.starred === false ? "取消 star" : "star"} ${row.full_name} → ${res.status}`);
-        // 写回本地，别等下一轮同步：点完取消 star，列表里它就该立刻不是「我的收藏」；
-        // 点回来也要能立刻撤销 detached，否则得等两小时才恢复。
-        // 只对 source='starred' 生效——fork 不是 star 来的，取消 star 跟它没关系。
-        if (res.ok && b.starred === false && row.source === "starred") {
-          db.query("UPDATE repos SET detached=1, detached_at=? WHERE id=?").run(now(), row.id);
-        } else if (res.ok && b.starred !== false && row.source === "starred") {
-          db.query("UPDATE repos SET detached=0, detached_at=NULL WHERE id=?").run(row.id);
-        }
+        log(res.ok ? "info" : "error", `${wantStar ? "star" : "取消 star"} ${targetFullName} → ${res.status}`);
         if (res._err) return json({ ok: false, status: 0, error: `连不上 GitHub：${res._err}` }, 502);
-        return json({ ok: res.ok, status: res.status });
+        if (!res.ok) return json({ ok: false, status: res.status, error: `GitHub 返回 HTTP ${res.status}` }, res.status === 403 ? 403 : 502);
+
+        if (wantStar) {
+          if (!row) {
+            const detail = await gh(`/repos/${targetFullName}`, { maxWaitMs: 15000 }).catch(() => null);
+            if (detail && detail.id && detail.full_name) {
+              const saved = saveRepo(detail, "starred", now());
+              if (saved) {
+                const tags = applyAutoTags(saved);
+                for (const t of tags) addRepoTag.run(saved.id, tagByName(t).id, "auto");
+                row = db.query("SELECT * FROM repos WHERE id=?").get(saved.id);
+              }
+            }
+          } else {
+            db.query("UPDATE repos SET is_starred=1, detached=0, detached_at=NULL, starred_at=COALESCE(starred_at, ?) WHERE id=?").run(now(), row.id);
+            row = db.query("SELECT * FROM repos WHERE id=?").get(row.id);
+          }
+        } else if (row) {
+          if (row.is_own) {
+            db.query("UPDATE repos SET is_starred=0 WHERE id=?").run(row.id);
+          } else {
+            db.query("UPDATE repos SET is_starred=0, detached=1, detached_at=? WHERE id=?").run(now(), row.id);
+          }
+          row = db.query("SELECT * FROM repos WHERE id=?").get(row.id);
+        }
+        return json({ ok: true, status: res.status, id: row?.id || null, full_name: targetFullName, is_starred: wantStar });
       }
 
       /* ---- 隐藏 / 恢复 ---- */
@@ -2204,7 +2480,18 @@ const server = Bun.serve({
         }
       }
 
-      /* ---- 发现热门 ---- */
+      /* ---- GitHub 热门趋势（日 / 周 / 月） ---- */
+      if (p === "/api/trending") {
+        const qp = Object.fromEntries(u.searchParams);
+        const out = await fetchTrending({
+          since: qp.since || "weekly",
+          language: qp.language || "",
+          force: qp.force === "1" || qp.force === "true",
+        });
+        return json(out);
+      }
+
+      /* ---- 发现热门（自定义搜索） ---- */
       // 默认阈值下发：前端开机取一次，之后用户输入什么就传什么。
       // 放在鉴权门内（和 /api/discover 同级），避免匿名探测。
       if (p === "/api/discover/defaults") {
@@ -2238,12 +2525,48 @@ const server = Bun.serve({
       /* ---- 列出有 release 的项目 ---- */
       if (p === "/api/releases")
         return json(db.query(`
-          SELECT r.id, r.full_name, r.html_url, r.stars, r.topics, rel.tag, rel.name, rel.published_at, rel.url
+          SELECT r.id, r.full_name, r.html_url, r.stars, r.language, r.topics, r.is_own, r.is_fork,
+            rel.tag, rel.name, rel.published_at, rel.url, rel.body
           FROM releases rel JOIN repos r ON r.id=rel.repo_id
           ORDER BY rel.published_at DESC`).all());
 
-      /* ---- 导出 / 导入 ---- */
+      /* ---- 导出（JSON 完整备份 / Awesome Markdown） ---- */
       if (p === "/api/export") {
+        const fmtType = String(u.searchParams.get("format") || "json").toLowerCase();
+        if (fmtType === "markdown" || fmtType === "md") {
+          const rows = repoList({ scope: "all", sort: "stars", limit: 2000 });
+          const groups = new Map();
+          for (const r of rows) {
+            const group = (r.tags && r.tags[0]) || "未分类";
+            if (!groups.has(group)) groups.set(group, []);
+            groups.get(group).push(r);
+          }
+          const lines = [
+            `# 我的开源雷达清单`,
+            ``,
+            `> 导出于 ${now().slice(0, 10)} · 共 ${rows.length} 个仓库`,
+            ``,
+          ];
+          const sortedGroups = [...groups.entries()].sort((a, b) => b[1].length - a[1].length);
+          for (const [g, list] of sortedGroups) {
+            lines.push(`## ${g} (${list.length})`, ``);
+            for (const r of list) {
+              const desc = (r.digest_src === "ai" || r.digest_src === "manual") && r.digest
+                ? r.digest.split("\n")[0]
+                : (r.description || "暂无描述");
+              const lang = r.language ? ` · \`${r.language}\`` : "";
+              const note = r.note ? ` — 备注：${r.note.replace(/\s+/g, " ")}` : "";
+              lines.push(`- [${r.full_name}](${r.html_url}) (★ ${r.stars}${lang}): ${desc.replace(/\s+/g, " ")}${note}`);
+            }
+            lines.push(``);
+          }
+          return new Response(lines.join("\n"), {
+            headers: {
+              "content-type": "text/markdown; charset=utf-8",
+              "content-disposition": `attachment; filename="awesome-radar-${now().slice(0, 10)}.md"`,
+            },
+          });
+        }
         const data = {
           exported_at: now(),
           tags: db.query("SELECT * FROM tags").all(),
@@ -2273,6 +2596,72 @@ const server = Bun.serve({
             "content-disposition": `attachment; filename="radar-backup-${new Date().toISOString().slice(0, 10)}.json"`,
           },
         });
+      }
+
+      /* ---- 导入 JSON 备份 ---- */
+      if (p === "/api/import" && req.method === "POST") {
+        const rawText = await req.text();
+        if (rawText.length > 10 * 1024 * 1024) return json({ error: "备份文件超过 10MB 上限" }, 413);
+        let data;
+        try { data = JSON.parse(rawText); } catch { return json({ error: "备份文件不是合法 JSON" }, 400); }
+        if (!data || typeof data !== "object") return json({ error: "备份内容格式无效" }, 400);
+
+        const tagIdMap = new Map();
+        let restoredTags = 0;
+        let restoredRepos = 0;
+        let restoredHidden = 0;
+        db.transaction(() => {
+          if (Array.isArray(data.tags)) {
+            for (const t of data.tags) {
+              const name = String(t?.name || "").trim();
+              if (!name) continue;
+              const exist = db.query("SELECT id FROM tags WHERE name=?").get(name);
+              if (exist) {
+                tagIdMap.set(t.id, exist.id);
+              } else {
+                db.query("INSERT INTO tags (name, color, kind, sort, parent) VALUES (?,?,?,?,?)")
+                  .run(name, t.color || null, t.kind || "manual", Number(t.sort) || 0, t.parent || null);
+                tagIdMap.set(t.id, db.query("SELECT id FROM tags WHERE name=?").get(name).id);
+                restoredTags++;
+              }
+            }
+          }
+          if (Array.isArray(data.repos)) {
+            const updRepo = db.prepare(`UPDATE repos SET
+              note=COALESCE(NULLIF(?,''), note),
+              toread=CASE WHEN ?=1 THEN 1 ELSE toread END,
+              dropped=CASE WHEN ?=1 THEN 1 ELSE dropped END,
+              digest=CASE WHEN ? IN ('manual','ai') AND ?!='' THEN ? ELSE digest END,
+              digest_src=CASE WHEN ? IN ('manual','ai') AND ?!='' THEN ? ELSE digest_src END
+              WHERE id=?`);
+            for (const r of data.repos) {
+              if (!r?.id) continue;
+              const src = r.digest_src || "";
+              const dig = String(r.digest || "");
+              const res = updRepo.run(String(r.note || ""), r.toread ? 1 : 0, r.dropped ? 1 : 0, src, dig, dig, src, dig, dig, Number(r.id));
+              if (res.changes > 0) restoredRepos++;
+            }
+          }
+          if (Array.isArray(data.repo_tags)) {
+            const insRt = db.prepare("INSERT OR IGNORE INTO repo_tags (repo_id, tag_id, source) VALUES (?,?,?)");
+            for (const rt of data.repo_tags) {
+              const mappedTag = tagIdMap.get(rt?.tag_id);
+              if (!rt?.repo_id || !mappedTag) continue;
+              const exists = db.query("SELECT id FROM repos WHERE id=?").get(Number(rt.repo_id));
+              if (exists) insRt.run(Number(rt.repo_id), mappedTag, rt.source || "manual");
+            }
+          }
+          if (Array.isArray(data.hidden)) {
+            const insH = db.prepare("INSERT OR IGNORE INTO hidden (repo_id, at) VALUES (?,?)");
+            for (const h of data.hidden) {
+              if (!h?.repo_id) continue;
+              const res = insH.run(Number(h.repo_id), h.at || now());
+              if (res.changes > 0) restoredHidden++;
+            }
+          }
+        })();
+        log("info", `导入备份完成：标签 +${restoredTags}，更新仓库 ${restoredRepos}，隐藏 +${restoredHidden}`);
+        return json({ ok: true, restored: { tags: restoredTags, repos: restoredRepos, hidden: restoredHidden } });
       }
 
       /* ---------------- 出站代理设置

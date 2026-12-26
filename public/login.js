@@ -4,7 +4,7 @@ try {
   if (th === "light" || th === "dark") {
     document.documentElement.dataset.theme = th;
     const mc = document.querySelector('meta[name="theme-color"]');
-    if (mc) mc.content = th === "light" ? "#f4f5f7" : "#131417";
+    if (mc) mc.content = th === "light" ? "#F8FAFC" : "#090B10";
   }
 } catch {}
 const toastEl = $("#toast");

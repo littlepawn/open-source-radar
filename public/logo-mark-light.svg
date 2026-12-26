@@ -1,19 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="开源雷达">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
-    <linearGradient id="sweepL" x1="0.2" y1="0" x2="1" y2="0.8">
-      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.25"/>
-      <stop offset="100%" stop-color="#2563eb" stop-opacity="0.82"/>
+    <linearGradient id="lm-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F0F9FF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
     </linearGradient>
-    <linearGradient id="starL" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f59e0b"/>
-      <stop offset="100%" stop-color="#d97706"/>
+    <linearGradient id="lm-sweep" x1="0.2" y1="0" x2="1" y2="0.85">
+      <stop offset="0%" stop-color="#0284C7" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="lm-star" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
     </linearGradient>
   </defs>
-  <circle cx="32" cy="32" r="25" fill="none" stroke="#60a5fa" stroke-width="3.6"/>
-  <circle cx="32" cy="32" r="15" fill="none" stroke="#2563eb" stroke-width="2.8"/>
-  <path d="M32 32 L32 7 A25 25 0 0 1 56.15 25.53 Z" fill="url(#sweepL)"/>
-  <line x1="32" y1="32" x2="56.15" y2="25.53" stroke="#1d4ed8" stroke-width="2.4" stroke-linecap="round"/>
-  <circle cx="32" cy="32" r="2.8" fill="#1d4ed8"/>
-  <circle cx="42" cy="43.5" r="8.5" fill="#f59e0b" opacity="0.2"/>
-  <path d="M42 36.3 Q42 41.5 49.2 43.5 Q42 45.5 42 50.7 Q42 45.5 34.8 43.5 Q42 41.5 42 36.3 Z" fill="url(#starL)"/>
+  <rect width="128" height="128" rx="32" fill="url(#lm-bg)"/>
+  <rect x="1.5" y="1.5" width="125" height="125" rx="30.5" fill="none" stroke="#0284C7" stroke-width="2" stroke-opacity="0.22"/>
+  <path d="M64 64 L64 20 A44 44 0 0 1 106.4 52.4 Z" fill="url(#lm-sweep)"/>
+  <circle cx="64" cy="64" r="44" fill="none" stroke="#0284C7" stroke-width="6.5" stroke-opacity="0.86" stroke-linecap="round" stroke-dasharray="208 70"/>
+  <circle cx="64" cy="64" r="25" fill="none" stroke="#4F46E5" stroke-width="4.5" stroke-opacity="0.55" stroke-dasharray="116 44"/>
+  <line x1="64" y1="64" x2="105.2" y2="52.8" stroke="#0369A1" stroke-width="5.5" stroke-linecap="round"/>
+  <circle cx="64" cy="64" r="6" fill="#0C4A6E"/>
+  <circle cx="87" cy="87" r="19" fill="#F59E0B" opacity="0.22"/>
+  <path d="M87 71 L91.4 82.6 L103 87 L91.4 91.4 L87 103 L82.6 91.4 L71 87 L82.6 82.6 Z" fill="url(#lm-star)"/>
 </svg>

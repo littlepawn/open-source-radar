@@ -1,13 +1,26 @@
+---
+name: 开源雷达
+category: apps
+purpose: GitHub 收藏（Star / Fork / 自建仓库）与周/月热门趋势本地看板（Bun 零依赖 + SQLite）
+lifecycle: active
+deploy: local-macos
+asset_doc: none
+created_by: legacy (2026-10)
+last_touched: antigravity (2026-12-26)
+---
+
 # AGENTS.md · 开源雷达
 
-GitHub 收藏（star + fork）本地看板。上位约定见 `../AGENTS.md`。
+GitHub 收藏（star + fork）本地看板。上位约定见 `../../AGENTS.md`。
 
 ## 技术约定
 
 - **零第三方依赖**是硬约束。后端只用 Bun 内置（`Bun.serve`、`bun:sqlite`、`fetch`），前端手写，无构建步骤。加任何 npm 包前先问用户。
 - 数据只落 `data/radar.db`（SQLite）。不要引入 Postgres/Redis/向量库。
 - **token 只从环境变量读**（`GITHUB_TOKEN` / `GH_TOKEN`），永远不写进文件、日志、前端响应。
-- 单文件后端：路由、GitHub 客户端、规则引擎都在 `server.mjs`。要拆时先说明理由。
+- 后端主体在 `server.mjs`，纯逻辑拆到 `lib/`（含 `lib/trending.mjs` 负责 GitHub 日/周/月热门 HTML 解析与 Search API 兜底）。
+- **多身份仓库模型**：`repos` 表使用 `is_starred`、`is_own`、`is_fork`、`is_private`、`default_branch` 标识（由 `migrated_v3_flags` 幂等回填老库）。同步 Star 只维护 `is_starred`，同步自有仓库（`syncOwnedRepos()`）同时拉取自建与 Fork（含私有库）；只有 `is_starred=0 AND is_own=0` 时才置 `detached=1`。
+- **回写 GitHub 接口**：`POST /api/star` 支持按 `full_name` 直接从热门趋势一键 Star 并自动入库；`POST /api/fork/sync` 调 `merge-upstream` 一键同步 Fork；`PATCH /api/repo/:id/github` 仅限 `is_own=1` 回写描述/主页/Topics。
 
 ## 关键实现约束
 

@@ -55,17 +55,15 @@ Token 只在环境变量里，不落盘、不打日志。建法：<https://githu
 
 | 能力 | 说明 |
 |---|---|
-| **同步** | `/user/starred` 分页拉 star（保留 `starred_at` 时间），`/users/:login/repos` 拉自己的 fork；再次同步是增量的，追平上次边界即停 |
+| **同步** | `/user/starred` 分页拉 Star（保留 `starred_at`），`/user/repos?affiliation=owner` 一次同步自建与 Fork（含私有库）；多身份位共存不互相覆盖 |
 | **自动同步** | 默认开启、每 2 小时拉一次，间隔在「设置」页改（下限 15 分钟）。服务重启后按「上次同步 + 间隔」重算，错过就立刻补 |
-| **fork 上游** | 每个 fork 记录 `upstream`（`vaxilu/x-ui` 这类），卡片和详情都显示「fork 自 xxx」 |
-| **中文简介** | 规则引擎按描述 + topics + 语言生成一句中文定位，原作者写了中文就优先显示原文 |
-| **自动标签** | 31 条规则映射到业务域（AI / 大模型、容器 / 运维、网络代理、安卓逆向…），可手工增删 |
-| **看板** | 卡片网格、关键词搜索、按标签 / 语言筛选、按 star / 更新时间 / 收藏时间排序、暗色明亮双主题 |
-| **详情抽屉** | README 内联渲染、Topics、可改简介（改过的不再被规则覆盖）、可加自定义标签 |
-| **隐藏** | 不想看的项目一键隐藏，不影响 GitHub 上的 star |
-| **发现热门** | 走 GitHub Search API：总 star 榜 / 最近活跃 / 近 3 月-5 年新建，也能填原生搜索语法 |
-| **新版本** | 对 star 数前 25 的项目查 `/releases/latest`，有新版就在卡片上显示版本号 |
-| **备份** | 「导出备份」下载 JSON（标签 + 自定义简介 + 隐藏列表），不会被重新同步冲掉 |
+| **自建与 Fork 管理** | 自建仓库支持公开/私有/归档筛选与回写描述/主页/Topics；Fork 展示落后上游提交数，支持一键 `merge-upstream` 同步上游 |
+| **热门趋势（日/周/月）** | 直连 GitHub Trending 解析今日/本周/本月热门项目并缓存 2 小时（失败自动降级 Search API）；支持语言筛选与一键 Star 收编 |
+| **版本动态** | 按近期推送检查前 25 个活跃收藏与自建仓库的 `/releases/latest` 并摘要展示更新内容 |
+| **整理中心** | 统一聚合清理建议、停滞超半年、已隐藏与已取消四类条目，所有处置均手动确认 |
+| **双视图看板** | 卡片/列表双布局、纯 SVG 图标与官方语言色点、关键词/多标签/语言筛选、快捷键（`/` 搜索、`Esc` 关闭）、明暗双主题 |
+| **详情抽屉** | README 内联渲染、标签管理、手工/AI 中文简介与备注、库内相似推荐、AI 源码问答 |
+| **备份与导出** | 支持完整 JSON 备份导出与导入恢复，以及按标签分组的 Awesome List Markdown 导出 |
 
 ---
 
@@ -196,21 +194,27 @@ docker pull littlepawn/open-source-radar:2.4.4
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/status` | 统计、标签、语言分布、限速剩余、同步状态 |
-| GET | `/api/repos?q=&source=&tag=&lang=&sort=` | 列表（source: all/starred/fork/hidden） |
-| GET | `/api/repo/:id` | 单仓详情（含标签） |
+| GET | `/api/status` | 统计（含 own/fork_behind/cleanup）、标签、语言分布、限速剩余、同步状态 |
+| GET | `/api/repos?scope=&visibility=&tags=&lang=&sort=&q=` | 列表（scope: all/starred/fork/own/hidden/detached） |
+| GET | `/api/repo/:id` | 单仓详情（含标签、停滞、Fork 差距与相似推荐） |
+| GET | `/api/repo/by-name?full_name=` | 按仓库全名查询或临时收编（供热门趋势打开详情） |
+| PATCH | `/api/repo/:id/github` | 自建仓库元数据回写 GitHub（description/homepage/topics） |
 | GET | `/api/repo/:id/readme` | README 原文（首次抓取后本地缓存） |
-| POST | `/api/repo/update` | 改简介 `{id, digest}` |
+| POST | `/api/repo/update` | 改本地简介 / 备注 `{id, digest, note}` |
 | POST | `/api/repo/tag` | 加/删标签 `{repo_id, name 或 tag_id, action}` |
+| POST | `/api/star` | Star / 取消 Star（支持按 `full_name` 直接从热门榜 Star 入库） |
+| POST | `/api/fork/sync` | Fork 一键同步上游（调 GitHub `merge-upstream`） |
 | POST | `/api/hide` | 隐藏/恢复 `{id, hidden}` |
-| POST | `/api/sync` | 触发同步 `{kind: all\|starred\|fork}` |
+| POST | `/api/sync` | 触发同步 `{kind: all\|starred\|owned}` |
 | GET/POST | `/api/settings/autosync` | 自动同步开关与间隔；GET 另返回 `next_run_at`、`last_error` |
 | GET/POST | `/api/proxy` | 出站代理；POST 会先试连通再保存，`{url:""}` 恢复直连 |
 | POST | `/api/proxy/test` | 只试不存 `{url}`，返回 `{ok, status, ms}` 或 `{ok:false, error}` |
 | GET | `/api/events` | SSE，同步进度推送 |
-| GET | `/api/discover?sort=&days=&q=&page=` | 热门发现 |
+| GET | `/api/trending?since=&language=&force=` | GitHub 热门趋势（daily/weekly/monthly，2h SQLite 缓存 + 兜底） |
+| GET | `/api/discover?sort=&days=&q=&page=` | 高级搜索发现 |
 | POST | `/api/releases/check` | 检查新版本 `{limit}` |
-| GET | `/api/export` | 导出 JSON |
+| GET | `/api/export?format=json\|markdown` | 导出 JSON 完整备份或 Awesome List Markdown |
+| POST | `/api/import` | 导入 JSON 备份（合并恢复标签、备注、待读与 AI/人工简介） |
 | GET/POST | `/api/auth/state` `/api/auth/login` `/api/auth/logout` | 登录态、登录、登出 |
 
 ---
@@ -239,6 +243,7 @@ lib/rules.mjs                中文简介规则引擎（唯一规则表）
 lib/insight.mjs              停滞判定 / 清理候选 / fork 落后 / 相似度
 lib/ai.mjs                   AI 对话：预算裁剪、消息拼装、服务商预设
 lib/discover.mjs             发现页阈值收敛与查询串拼装
+lib/trending.mjs             GitHub 日/周/月热门趋势 HTML 解析与兜底查询
 lib/schedule.mjs             自动同步时间计算（ISO 解析、错过即补、间隔收敛）
 lib/proxy.mjs                出站代理：SOCKS5 握手、本地桥、错误归类
 public/index.html            主看板结构
