@@ -45,7 +45,7 @@ fi
 # HOME 指向数据目录：/root 在降权后不可写，bun 放缓存会失败
 export HOME="$DATA_DIR"
 
-if command -v setpriv >/dev/null 2>&1; then
+if command -v setpriv >/dev/null 2>&1 && setpriv --help 2>&1 | grep -q -- "--reuid"; then
   exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups -- "$@"
 elif command -v su-exec >/dev/null 2>&1; then
   exec su-exec "$PUID:$PGID" "$@"
